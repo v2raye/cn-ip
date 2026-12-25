@@ -55,12 +55,20 @@ jobs:
             echo "::error::Do not edit dist/ or state/ directly in pull requests; they are generated automatically on main."
             exit 1
           fi
-      - name: Run unit tests and verify committed dist/
+      - name: Run unit tests
+        run: python3 -m unittest discover -s scripts -v
+      - name: Verify live build and outputs against baseline
         run: |
-          python3 -m unittest discover -s scripts -v
-          python3 scripts/build.py --verify-dist
-      - name: Verify live build against baseline
-        run: python3 scripts/build.py --out /tmp/cn-ip-pr-check --baseline dist --require-baseline --force
+          python3 scripts/build.py \
+            --out /tmp/cn-ip-pr-check \
+            --state /tmp/cn-ip-pr-check-state.json \
+            --baseline dist \
+            --require-baseline \
+            --force
+          python3 scripts/build.py \
+            --verify-dist \
+            --out /tmp/cn-ip-pr-check \
+            --state /tmp/cn-ip-pr-check-state.json
 
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

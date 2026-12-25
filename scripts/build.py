@@ -431,9 +431,13 @@ def parse_iplocate_zip(
 def load_fingerprints(state_file: Path | None) -> dict[str, str] | None:
     if state_file is None or not state_file.exists():
         return None
-    data = json.loads(state_file.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError(f"Invalid fingerprint state file: {state_file}")
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"Expected JSON object in {state_file}")
+    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as err:
+        print(f"Invalid fingerprint state file {state_file} ({err}); rebuilding ...")
+        return None
     return {k: str(data[k]) for k in FINGERPRINT_KEYS if k in data}
 
 

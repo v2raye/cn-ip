@@ -2,7 +2,7 @@
   "ip-to-country.csv": "263a550be64910e73ce73b79dba4e34092aab97ceafbf05c4904cb5c81ea7c47",
   "china.txt": "bc3105d448e57f134d628847bb9a6d4a432a008563ac24cad5741473a86aba4e",
   "china6.txt": "cb787f39c295d1438e640431ee9ff03d84cf3ea085d2649a9a3c94edf18488be",
-  "scripts/build.py": "15a20f645e46f8b41a847a32b08825de47380dd5ee477a76efa49dddc12aa28a",
+  "scripts/build.py": "de922983bbcd660751071a6e55b6bf75c5a56b3e987b08b949d0a26cda872a37",
   "outputs": {
     "cn-ip.txt": "903646ed0f7c060cece023d990387367c065eecaada01ad7c8235da25c567b48",
     "surge-cn-ip.list": "63206093ddebe8f850e4c388efdbb5e3d23d44e98272a4fdacaa42be92213a9a",

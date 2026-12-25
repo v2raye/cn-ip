@@ -246,6 +246,14 @@ class BuildTests(unittest.TestCase):
             b.write_fingerprints(state_path, fp1, {})
             self.assertEqual(b.load_fingerprints(state_path), fp1)
 
+            # Corrupted or non-object fingerprint JSON falls back to None (triggers rebuild)
+            state_path.write_text("{not valid json", encoding="utf-8")
+            self.assertIsNone(b.load_fingerprints(state_path))
+            state_path.write_text("[1, 2, 3]\n", encoding="utf-8")
+            self.assertIsNone(b.load_fingerprints(state_path))
+            state_path.write_bytes(b"\xff\xfe")
+            self.assertIsNone(b.load_fingerprints(state_path))
+
             # Custom --out without explicit --state isolates repo state/
             custom_out = Path(tmp) / "custom-out"
             self.assertIsNone(b.resolve_state_file(custom_out, None))
@@ -278,6 +286,12 @@ class BuildTests(unittest.TestCase):
                 b.write_outputs(out, v4 + [ipaddress.ip_network("9.9.9.9/32")], v6)
                 self.assertFalse(b.should_skip_rebuild([], out, False, state))
                 b.write_outputs(out, v4, v6)
+                # Corrupted state JSON fails verify_dist strictly, but triggers rebuild in should_skip_rebuild
+                state.write_text("{corrupt json", encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    b.verify_dist(out, state)
+                self.assertFalse(b.should_skip_rebuild([], out, False, state))
+                b.write_fingerprints(state, dict.fromkeys(b.FINGERPRINT_KEYS, "test"), hashes)
                 (out / "surge-cn-ip.list").unlink()
                 self.assertFalse(b.should_skip_rebuild([], out, False, state))
                 extra = out / "extra.txt"
