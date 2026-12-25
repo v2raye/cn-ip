@@ -54,7 +54,12 @@ MAX_CSV_BYTES = 120 * 1024 * 1024
 MAX_TEXT_BYTES = 10 * 1024 * 1024
 TARGET_CSV_PATTERN = re.compile(r"^ip-to-country(?:-\d{8})?\.csv$", re.IGNORECASE)
 
-FINGERPRINT_KEYS = ("ip-to-country.csv", "china.txt", "china6.txt")
+FINGERPRINT_KEYS = (
+    "ip-to-country.csv",
+    "china.txt",
+    "china6.txt",
+    "scripts/build.py",
+)
 
 # RFC 6890 / IANA IPv4 Special-Purpose Address Registry (non-globally-reachable)
 RESERVED_V4 = (
@@ -413,8 +418,8 @@ def parse_iplocate_zip(
             return v4, v6, target_name, bounded.hexdigest()
 
 
-def load_fingerprints(state_file: Path) -> dict[str, str] | None:
-    if not state_file.exists():
+def load_fingerprints(state_file: Path | None) -> dict[str, str] | None:
+    if state_file is None or not state_file.exists():
         return None
     data = json.loads(state_file.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
@@ -422,10 +427,39 @@ def load_fingerprints(state_file: Path) -> dict[str, str] | None:
     return {k: str(data[k]) for k in FINGERPRINT_KEYS if k in data}
 
 
-def write_fingerprints(state_file: Path, fingerprints: dict[str, str]) -> None:
+def write_fingerprints(state_file: Path | None, fingerprints: dict[str, str]) -> None:
+    if state_file is None:
+        return
     state_file.parent.mkdir(parents=True, exist_ok=True)
     ordered = {k: fingerprints[k] for k in FINGERPRINT_KEYS}
     state_file.write_text(json.dumps(ordered, indent=2) + "\n", encoding="utf-8")
+
+
+def resolve_state_file(out_dir: Path, explicit_state: Path | None) -> Path | None:
+    if explicit_state is not None:
+        return explicit_state
+    if out_dir.resolve() == DIST.resolve():
+        return STATE_FILE
+    # Custom --out without explicit --state stays isolated from repo state/.
+    return None
+
+
+def compute_script_sha256(script_path: Path | None = None) -> str:
+    path = script_path if script_path is not None else Path(__file__)
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def should_skip_rebuild(
+    changed_keys: list[str], out_dir: Path, force: bool
+) -> bool:
+    if changed_keys or force:
+        return False
+    try:
+        verify_dist(out_dir)
+    except (ValueError, OSError) as err:
+        print(f"Existing outputs incomplete or invalid ({err}); rebuilding ...")
+        return False
+    return True
 
 
 def fingerprints_changed(
@@ -651,9 +685,9 @@ def format_skipped_summary(fingerprints: dict[str, str]) -> str:
     lines = [
         "## Mainland China IP Intersection Summary",
         "",
-        "All upstream file SHA-256 fingerprints are unchanged; rebuild skipped.",
+        "All upstream and build-script SHA-256 fingerprints are unchanged and outputs are valid; rebuild skipped.",
         "",
-        "| Upstream File | Status | SHA-256 |",
+        "| Input | Status | SHA-256 |",
         "| --- | --- | --- |",
     ]
     for key in FINGERPRINT_KEYS:
@@ -712,6 +746,7 @@ def format_summary(
             f"| {iplocate_label} | {'updated' if 'ip-to-country.csv' in changed_set else 'unchanged'} | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | `{fingerprints['ip-to-country.csv']}` |",
             f"| `china.txt` | {'updated' if 'china.txt' in changed_set else 'unchanged'} | {upstream_counts['op_v4']:,} | `{fingerprints['china.txt']}` |",
             f"| `china6.txt` | {'updated' if 'china6.txt' in changed_set else 'unchanged'} | {upstream_counts['op_v6']:,} | `{fingerprints['china6.txt']}` |",
+            f"| `scripts/build.py` | {'updated' if 'scripts/build.py' in changed_set else 'unchanged'} | - | `{fingerprints['scripts/build.py']}` |",
             "",
         ]
     )
@@ -740,8 +775,8 @@ def main() -> None:
     parser.add_argument(
         "--state",
         type=Path,
-        default=STATE_FILE,
-        help="Path to upstream SHA-256 fingerprint file (default: state/upstream-sha256.json)",
+        default=None,
+        help="Path to SHA-256 fingerprint file (default: state/upstream-sha256.json for default --out; disabled for custom --out unless set)",
     )
     parser.add_argument(
         "--require-baseline",
@@ -772,7 +807,8 @@ def main() -> None:
 
     baseline_dir = args.baseline if args.baseline is not None else args.out
     baseline = load_baseline(baseline_dir, require_baseline=args.require_baseline)
-    prev_fingerprints = load_fingerprints(args.state)
+    state_file = resolve_state_file(args.out, args.state)
+    prev_fingerprints = load_fingerprints(state_file)
 
     print("Downloading IPLocate ip-to-country.csv.zip ...")
     iplocate_zip, _ = fetch_bytes(IPLOCATE_URL, MAX_ZIP_BYTES)
@@ -786,10 +822,11 @@ def main() -> None:
         "ip-to-country.csv": csv_sha,
         "china.txt": op_v4_sha,
         "china6.txt": op_v6_sha,
+        "scripts/build.py": compute_script_sha256(),
     }
     changed_keys = fingerprints_changed(prev_fingerprints, current_fingerprints)
 
-    if not changed_keys and not args.force:
+    if should_skip_rebuild(changed_keys, args.out, args.force):
         emit_summary(format_skipped_summary(current_fingerprints))
         return
 
@@ -804,7 +841,7 @@ def main() -> None:
         allow_large_change=args.allow_large_change,
     )
     write_outputs(args.out, inter_v4, inter_v6)
-    write_fingerprints(args.state, current_fingerprints)
+    write_fingerprints(state_file, current_fingerprints)
 
     summary = format_summary(
         stats,

@@ -46,8 +46,12 @@ jobs:
         with:
           python-version: '3.12'
       - name: Reject direct edits to dist/ or state/ in pull requests
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ -n "$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- dist/ state/)" ]; then
+          set -euo pipefail
+          git rev-parse --verify "origin/${BASE_REF}" >/dev/null
+          if ! git diff --quiet "origin/${BASE_REF}...HEAD" -- dist/ state/; then
             echo "::error::Do not edit dist/ or state/ directly in pull requests; they are generated automatically on main."
             exit 1
           fi
@@ -56,7 +60,7 @@ jobs:
           python3 -m unittest discover -s scripts -v
           python3 scripts/build.py --verify-dist
       - name: Verify live build against baseline
-        run: python3 scripts/build.py --out /tmp/cn-ip-pr-check --baseline dist --state /tmp/cn-ip-pr-check/upstream-sha256.json --require-baseline --force
+        run: python3 scripts/build.py --out /tmp/cn-ip-pr-check --baseline dist --require-baseline --force
 
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'

@@ -10,7 +10,7 @@
 2. **[china-operator-ip](https://github.com/gaoyifan/china-operator-ip)** — `ip-lists` 分支的 `china.txt`（IPv4）与 `china6.txt`（IPv6）
 
 生成与安全校验流程：
-- **基于内容指纹按需重建**：计算并比对解压后的 `ip-to-country.csv`、`china.txt`、`china6.txt` 三个文件的 SHA-256（记录于 `state/upstream-sha256.json`）；全部相同直接跳过，任意一个变化即重新计算交集；下载或安全校验失败时保留原规则与原指纹；
+- **基于内容与构建脚本指纹按需重建**：计算并比对解压后的 `ip-to-country.csv`、`china.txt`、`china6.txt` 以及 `scripts/build.py` 的 SHA-256（记录于 `state/upstream-sha256.json`）；全部相同且目标输出完整时直接跳过，任意一个变化或目标输出缺失/损坏即自动重建；下载或安全校验失败时保留原规则与原指纹；自定义 `--out` 默认隔离仓库指纹状态；
 - 仅保留**两个数据源同时确认属于中国大陆（CN）**的 IPv4 / IPv6 地址区间；
 - **地址空间过滤**：
   - IPv4 剔除 RFC 6890 / IANA 全部私网、CGNAT、保留与组播网段；

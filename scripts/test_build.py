@@ -211,21 +211,46 @@ class BuildTests(unittest.TestCase):
             "ip-to-country.csv": "aaa",
             "china.txt": "bbb",
             "china6.txt": "ccc",
+            "scripts/build.py": "ddd",
         }
         self.assertEqual(b.fingerprints_changed(None, fp1), list(b.FINGERPRINT_KEYS))
         self.assertEqual(b.fingerprints_changed(fp1, dict(fp1)), [])
 
-        fp2 = dict(fp1, **{"china6.txt": "ddd"})
+        fp2 = dict(fp1, **{"china6.txt": "eee"})
         self.assertEqual(b.fingerprints_changed(fp1, fp2), ["china6.txt"])
 
-        fp3 = dict(fp1, **{"ip-to-country.csv": "eee"})
-        self.assertEqual(b.fingerprints_changed(fp1, fp3), ["ip-to-country.csv"])
+        fp3 = dict(fp1, **{"scripts/build.py": "fff"})
+        self.assertEqual(b.fingerprints_changed(fp1, fp3), ["scripts/build.py"])
 
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state" / "upstream-sha256.json"
             self.assertIsNone(b.load_fingerprints(state_path))
             b.write_fingerprints(state_path, fp1)
             self.assertEqual(b.load_fingerprints(state_path), fp1)
+
+            # Custom --out without explicit --state isolates repo state/
+            custom_out = Path(tmp) / "custom-out"
+            self.assertIsNone(b.resolve_state_file(custom_out, None))
+            self.assertEqual(b.resolve_state_file(custom_out, state_path), state_path)
+            self.assertEqual(b.resolve_state_file(b.DIST, None), b.STATE_FILE)
+
+    def test_skip_rebuild_verifies_output_completeness(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            out.mkdir()
+            # Empty output dir must NOT skip rebuild even when fingerprints match
+            self.assertFalse(b.should_skip_rebuild([], out, force=False))
+
+            # Copy committed dist/ and verify complete dir skips, missing Surge file rebuilds
+            if (b.DIST / "cn-ip.txt").exists():
+                for f in b.DIST.iterdir():
+                    (out / f.name).write_bytes(f.read_bytes())
+                self.assertTrue(b.should_skip_rebuild([], out, force=False))
+                self.assertFalse(b.should_skip_rebuild([], out, force=True))
+                self.assertFalse(b.should_skip_rebuild(["scripts/build.py"], out, force=False))
+
+                (out / "surge-cn-ip.list").unlink()
+                self.assertFalse(b.should_skip_rebuild([], out, force=False))
 
     def test_require_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
