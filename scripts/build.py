@@ -143,11 +143,8 @@ MAX_V6_IP_DELTA = 0.15     # ±15% net IPv6 address coverage
 MAX_V6_CHURN = 0.15        # 15% IPv6 address-set churn (added + removed) / old
 
 HEADER_LINES = (
-    "# Mainland China IP Intersection (IPLocate CN ∩ china-operator-ip ∩ four mainland filters)",
+    "# Mainland China IP Intersection (IPLocate CN ∩ china-operator-ip)",
     "# IP address data powered by IPLocate.io (https://www.iplocate.io) under CC BY-SA 4.0",
-    "# IP Geolocation by DB-IP (https://db-ip.com), CC BY 4.0",
-    "# Includes GeoLite data created by MaxMind (https://www.maxmind.com)",
-    "# Additional filters: sapics/server-country and lionsoul2014/ip2region",
     "# Operator BGP routes from gaoyifan/china-operator-ip under MIT",
 )
 
