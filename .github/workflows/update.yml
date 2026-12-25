@@ -10,11 +10,17 @@ on:
         required: false
         type: boolean
         default: false
+      force:
+        description: 'Force rebuild even when all upstream SHA-256 fingerprints are unchanged'
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: &watched
       - 'scripts/**'
       - 'dist/**'
+      - 'state/**'
       - '.github/workflows/update.yml'
   pull_request:
     paths: *watched
@@ -39,10 +45,10 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - name: Reject direct edits to dist/ in pull requests
+      - name: Reject direct edits to dist/ or state/ in pull requests
         run: |
-          if [ -n "$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- dist/)" ]; then
-            echo "::error::Do not edit dist/ directly in pull requests; dist/ is generated automatically on main."
+          if [ -n "$(git diff --name-only origin/${{ github.base_ref }}...HEAD -- dist/ state/)" ]; then
+            echo "::error::Do not edit dist/ or state/ directly in pull requests; they are generated automatically on main."
             exit 1
           fi
       - name: Run unit tests and verify committed dist/
@@ -50,9 +56,7 @@ jobs:
           python3 -m unittest discover -s scripts -v
           python3 scripts/build.py --verify-dist
       - name: Verify live build against baseline
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/build.py --out /tmp/cn-ip-pr-check --baseline dist --require-baseline
+        run: python3 scripts/build.py --out /tmp/cn-ip-pr-check --baseline dist --state /tmp/cn-ip-pr-check/upstream-sha256.json --require-baseline --force
 
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -70,19 +74,27 @@ jobs:
       - name: Run tests and build intersection lists
         env:
           ALLOW_LARGE_CHANGE: ${{ inputs.allow_large_change }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_REBUILD: ${{ inputs.force }}
         run: |
           python3 -m unittest discover -s scripts -v
-          python3 scripts/build.py --require-baseline
+          args=(--require-baseline)
+          if [ "${FORCE_REBUILD:-false}" = "true" ]; then
+            args+=(--force)
+          fi
+          python3 scripts/build.py "${args[@]}"
           python3 scripts/build.py --verify-dist
       - name: Commit and push if changed
         run: |
-          git add dist/
+          git add dist/ state/upstream-sha256.json
           if git diff --cached --quiet; then
-            echo "No IP changes detected."
+            echo "No rule or fingerprint changes detected."
             exit 0
           fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: update mainland China IPv4 & IPv6 lists"
+          if git diff --cached --quiet -- dist/; then
+            git commit -m "chore: update upstream SHA-256 fingerprints"
+          else
+            git commit -m "chore: update mainland China IPv4 & IPv6 lists"
+          fi
           git push origin HEAD:main

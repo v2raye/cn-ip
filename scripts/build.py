@@ -7,19 +7,20 @@ Sources:
 2. china-operator-ip (MIT)
    https://github.com/gaoyifan/china-operator-ip
 
-Output:
-Exact mathematical intersection (IPLocate CN ∩ china-operator-ip),
-restricted to globally routable space (IPv6 2000::/3 minus IANA special-purpose
-blocks; IPv4 minus RFC 6890 special-purpose blocks), with adjacent CIDRs collapsed,
-dynamic count/coverage/churn thresholds enforced against the previous baseline,
-and upstream freshness monitoring.
+Update flow:
+- Download upstream files and compute SHA-256 of the decompressed
+  ip-to-country.csv, china.txt, and china6.txt.
+- Compare against state/upstream-sha256.json:
+  - All identical -> skip rebuild and exit 0.
+  - Any changed -> rebuild intersection, run all safety checks, then write
+    updated dist/ files and state/upstream-sha256.json.
+- On download or validation failure, preserve existing dist/ and fingerprints.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import email.utils
 import hashlib
 import io
 import ipaddress
@@ -30,11 +31,11 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
+STATE_FILE = ROOT / "state" / "upstream-sha256.json"
 
 IPLOCATE_URL = (
     "https://github.com/iplocate/ip-address-databases/raw/refs/heads/main/"
@@ -46,17 +47,14 @@ OPERATOR_V4_URL = (
 OPERATOR_V6_URL = (
     "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
 )
-OPERATOR_COMMIT_API_URL = (
-    "https://api.github.com/repos/gaoyifan/china-operator-ip/commits/ip-lists"
-)
-MAX_API_BYTES = 1 * 1024 * 1024
 
 CHUNK_SIZE = 65_536
 MAX_ZIP_BYTES = 50 * 1024 * 1024
 MAX_CSV_BYTES = 120 * 1024 * 1024
 MAX_TEXT_BYTES = 10 * 1024 * 1024
-TARGET_CSV_PATTERN = re.compile(r"^ip-to-country(?:-(\d{8}))?\.csv$", re.IGNORECASE)
-MAX_UPSTREAM_AGE_HOURS = 72
+TARGET_CSV_PATTERN = re.compile(r"^ip-to-country(?:-\d{8})?\.csv$", re.IGNORECASE)
+
+FINGERPRINT_KEYS = ("ip-to-country.csv", "china.txt", "china6.txt")
 
 # RFC 6890 / IANA IPv4 Special-Purpose Address Registry (non-globally-reachable)
 RESERVED_V4 = (
@@ -136,14 +134,15 @@ HEADER_LINES = (
 )
 
 
-class BoundedReader(io.RawIOBase):
-    """Wrap a binary stream and fail if more than max_bytes are read."""
+class BoundedHashingReader(io.RawIOBase):
+    """Wrap a binary stream, enforce max_bytes, and compute SHA-256 on the fly."""
 
     def __init__(self, stream: io.BufferedIOBase, max_bytes: int, label: str) -> None:
         self._stream = stream
         self._max_bytes = max_bytes
         self._label = label
         self.total_read = 0
+        self._hasher = hashlib.sha256()
 
     def readable(self) -> bool:
         return True
@@ -157,6 +156,7 @@ class BoundedReader(io.RawIOBase):
             raise ValueError(
                 f"{self._label} exceeded maximum size limit ({self._max_bytes} bytes)"
             )
+        self._hasher.update(chunk)
         return chunk
 
     def readinto(self, b: bytearray | memoryview) -> int:
@@ -164,6 +164,9 @@ class BoundedReader(io.RawIOBase):
         n = len(data)
         b[:n] = data
         return n
+
+    def hexdigest(self) -> str:
+        return self._hasher.hexdigest()
 
 
 def read_limited_stream(stream: io.BufferedIOBase, max_bytes: int, label: str) -> bytes:
@@ -178,24 +181,12 @@ def read_limited_stream(stream: io.BufferedIOBase, max_bytes: int, label: str) -
     return bytes(buf)
 
 
-def parse_http_datetime(raw: str | None) -> datetime | None:
-    if not raw:
-        return None
-    try:
-        dt = email.utils.parsedate_to_datetime(raw)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (TypeError, ValueError):
-        return None
-
-
 def fetch_bytes(
     url: str,
     max_bytes: int,
     retries: int = 4,
     timeout: int = 60,
-) -> tuple[bytes, str, datetime | None]:
+) -> tuple[bytes, str]:
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "v2raye-cn-ip/1.0", "Accept": "*/*"},
@@ -209,14 +200,13 @@ def fetch_bytes(
                     raise ValueError(
                         f"Download {url} Content-Length {content_length} exceeds limit {max_bytes}"
                     )
-                last_mod = parse_http_datetime(resp.headers.get("Last-Modified"))
                 data = read_limited_stream(resp, max_bytes, url)
             if not data:
                 raise RuntimeError(f"Empty download from {url}")
             if data.startswith(b"version https://git-lfs.github.com/"):
                 raise RuntimeError(f"Received Git LFS pointer instead of data: {url}")
             digest = hashlib.sha256(data).hexdigest()
-            return data, digest, last_mod
+            return data, digest
         except ValueError:
             raise
         except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as err:
@@ -384,7 +374,8 @@ def parse_iplocate_zip(
     zip_bytes: bytes,
     max_csv_bytes: int = MAX_CSV_BYTES,
     expected_pattern: re.Pattern[str] = TARGET_CSV_PATTERN,
-) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network], str, datetime | None]:
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network], str, str]:
+    """Stream-parse CN records from the IPLocate ZIP and return decompressed CSV SHA-256."""
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
     except zipfile.BadZipFile as err:
@@ -402,8 +393,7 @@ def parse_iplocate_zip(
             )
         target = csv_infos[0]
         target_name = Path(target.filename).name
-        match = expected_pattern.fullmatch(target_name)
-        if not match:
+        if not expected_pattern.fullmatch(target_name):
             raise ValueError(
                 f"Unexpected CSV filename in ZIP: {target.filename} (expected {expected_pattern.pattern})"
             )
@@ -411,73 +401,39 @@ def parse_iplocate_zip(
             raise ValueError(
                 f"Declared CSV size {target.file_size} exceeds limit {max_csv_bytes}"
             )
-        csv_date: datetime | None = None
-        if match.group(1):
-            csv_date = datetime.strptime(match.group(1), "%Y%m%d").replace(tzinfo=timezone.utc)
         with zf.open(target, "r") as raw_member:
-            bounded = BoundedReader(raw_member, max_csv_bytes, target.filename)
+            bounded = BoundedHashingReader(raw_member, max_csv_bytes, target.filename)
             text_stream = io.TextIOWrapper(
                 io.BufferedReader(bounded), encoding="utf-8-sig", newline=""
             )
             v4, v6 = parse_iplocate_cn_csv_stream(text_stream)
-            return v4, v6, target_name, csv_date
+            # Drain any trailing buffered bytes so the digest always covers 100% of the CSV.
+            while bounded.read(CHUNK_SIZE):
+                pass
+            return v4, v6, target_name, bounded.hexdigest()
 
 
-def parse_github_commit_timestamp(payload: bytes) -> datetime | None:
-    try:
-        data = json.loads(payload.decode("utf-8"))
-        commit = data.get("commit", {})
-        raw = (
-            (commit.get("committer") or {}).get("date")
-            or (commit.get("author") or {}).get("date")
-        )
-        if not raw:
-            return None
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except (UnicodeDecodeError, ValueError, TypeError, AttributeError):
+def load_fingerprints(state_file: Path) -> dict[str, str] | None:
+    if not state_file.exists():
         return None
+    data = json.loads(state_file.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid fingerprint state file: {state_file}")
+    return {k: str(data[k]) for k in FINGERPRINT_KEYS if k in data}
 
 
-def fetch_github_branch_timestamp(api_url: str, timeout: int = 20) -> datetime | None:
-    headers = {
-        "User-Agent": "v2raye-cn-ip/1.0",
-        "Accept": "application/vnd.github+json",
-    }
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(api_url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = read_limited_stream(resp, MAX_API_BYTES, api_url)
-        return parse_github_commit_timestamp(data)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-        return None
+def write_fingerprints(state_file: Path, fingerprints: dict[str, str]) -> None:
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    ordered = {k: fingerprints[k] for k in FINGERPRINT_KEYS}
+    state_file.write_text(json.dumps(ordered, indent=2) + "\n", encoding="utf-8")
 
 
-def check_freshness(
-    source_timestamps: dict[str, datetime | None],
-    now: datetime | None = None,
-    max_age_hours: int = MAX_UPSTREAM_AGE_HOURS,
+def fingerprints_changed(
+    previous: dict[str, str] | None, current: dict[str, str]
 ) -> list[str]:
-    current = now if now is not None else datetime.now(timezone.utc)
-    limit = timedelta(hours=max_age_hours)
-    warnings: list[str] = []
-    for label, ts in source_timestamps.items():
-        if ts is None:
-            warnings.append(f"{label}: freshness cannot be verified")
-            continue
-        age = current - ts
-        if age > limit:
-            hours = age.total_seconds() / 3600
-            warnings.append(
-                f"{label} appears stale: timestamp {ts.strftime('%Y-%m-%d %H:%M UTC')} "
-                f"({hours:.1f}h old, threshold {max_age_hours}h)"
-            )
-    return warnings
+    if previous is None:
+        return list(FINGERPRINT_KEYS)
+    return [k for k in FINGERPRINT_KEYS if previous.get(k) != current.get(k)]
 
 
 def compute_intersection(
@@ -666,7 +622,6 @@ def verify_dist(dist_dir: Path) -> None:
     if v6 != list(ipaddress.collapse_addresses(v6)):
         raise ValueError("dist/cn-ip.txt IPv6 section is not canonically sorted/collapsed")
 
-    # Ensure no reserved/non-GUA ranges exist in committed dist files
     res_v4 = nets_to_intervals([ipaddress.IPv4Network(x) for x in RESERVED_V4])
     allowed_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in ALLOWED_V6_GUA])
     res_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in RESERVED_V6_IN_GUA])
@@ -687,16 +642,32 @@ def verify_dist(dist_dir: Path) -> None:
         path = dist_dir / name
         if path.read_text(encoding="utf-8") != content:
             raise ValueError(f"Inconsistent serialization in {path}")
-    print(f"Verified {dist_dir}: v4={len(v4)} CIDRs, v6={len(v6)} CIDRs (all {len(expected)} files consistent)")
+    print(
+        f"Verified {dist_dir}: v4={len(v4)} CIDRs, v6={len(v6)} CIDRs (all {len(expected)} files consistent)"
+    )
+
+
+def format_skipped_summary(fingerprints: dict[str, str]) -> str:
+    lines = [
+        "## Mainland China IP Intersection Summary",
+        "",
+        "All upstream file SHA-256 fingerprints are unchanged; rebuild skipped.",
+        "",
+        "| Upstream File | Status | SHA-256 |",
+        "| --- | --- | --- |",
+    ]
+    for key in FINGERPRINT_KEYS:
+        lines.append(f"| `{key}` | unchanged | `{fingerprints[key]}` |")
+    lines.append("")
+    return "\n".join(lines)
 
 
 def format_summary(
     stats: dict[str, float | int],
-    digests: dict[str, str],
+    fingerprints: dict[str, str],
+    changed_keys: list[str],
     upstream_counts: dict[str, int],
     csv_name: str = "",
-    source_timestamps: dict[str, datetime | None] | None = None,
-    freshness_warnings: list[str] | None = None,
 ) -> str:
     def fmt_row(label: str, cur_key: str, old_key: str, delta_key: str) -> str:
         cur = int(stats[cur_key])
@@ -706,9 +677,7 @@ def format_summary(
             return f"| {label} | {old:,} | {cur:,} | {delta:+.2%} |"
         return f"| {label} | - | {cur:,} | initial |"
 
-    def fmt_ts(ts: datetime | None) -> str:
-        return ts.strftime("%Y-%m-%d %H:%M UTC") if ts is not None else "unknown"
-
+    changed_set = set(changed_keys)
     lines = [
         "## Mainland China IP Intersection Summary",
         "",
@@ -732,30 +701,29 @@ def format_summary(
             ]
         )
 
-    ts_map = source_timestamps or {}
-    iplocate_label = f"IPLocate CN (`{csv_name}`)" if csv_name else "IPLocate CN"
+    iplocate_label = f"`ip-to-country.csv` (`{csv_name}`)" if csv_name else "`ip-to-country.csv`"
     lines.extend(
         [
             "",
-            "### Upstream Sources",
+            "### Upstream Fingerprints (Content SHA-256)",
             "",
-            "| Source | Count | Updated | SHA-256 |",
+            "| Upstream File | Status | Count | SHA-256 |",
             "| --- | --- | --- | --- |",
-            f"| {iplocate_label} | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | {fmt_ts(ts_map.get('iplocate'))} | `{digests['iplocate']}` |",
-            f"| china-operator-ip (IPv4) | {upstream_counts['op_v4']:,} | {fmt_ts(ts_map.get('operator'))} | `{digests['op_v4']}` |",
-            f"| china-operator-ip (IPv6) | {upstream_counts['op_v6']:,} | {fmt_ts(ts_map.get('operator'))} | `{digests['op_v6']}` |",
+            f"| {iplocate_label} | {'updated' if 'ip-to-country.csv' in changed_set else 'unchanged'} | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | `{fingerprints['ip-to-country.csv']}` |",
+            f"| `china.txt` | {'updated' if 'china.txt' in changed_set else 'unchanged'} | {upstream_counts['op_v4']:,} | `{fingerprints['china.txt']}` |",
+            f"| `china6.txt` | {'updated' if 'china6.txt' in changed_set else 'unchanged'} | {upstream_counts['op_v6']:,} | `{fingerprints['china6.txt']}` |",
             "",
         ]
     )
-
-    if freshness_warnings:
-        lines.append("### Freshness Warnings")
-        lines.append("")
-        for warn in freshness_warnings:
-            lines.append(f"- ⚠️ {warn}")
-        lines.append("")
-
     return "\n".join(lines)
+
+
+def emit_summary(summary: str) -> None:
+    print(summary)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as fh:
+            fh.write(summary + "\n")
 
 
 def main() -> None:
@@ -770,9 +738,20 @@ def main() -> None:
         help="Baseline directory for dynamic delta/churn checks (defaults to --out)",
     )
     parser.add_argument(
+        "--state",
+        type=Path,
+        default=STATE_FILE,
+        help="Path to upstream SHA-256 fingerprint file (default: state/upstream-sha256.json)",
+    )
+    parser.add_argument(
         "--require-baseline",
         action="store_true",
         help="Fail if baseline cn-ip.txt is missing instead of skipping dynamic checks",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Force rebuild even when all upstream SHA-256 fingerprints are unchanged",
     )
     parser.add_argument(
         "--allow-large-change",
@@ -793,29 +772,29 @@ def main() -> None:
 
     baseline_dir = args.baseline if args.baseline is not None else args.out
     baseline = load_baseline(baseline_dir, require_baseline=args.require_baseline)
+    prev_fingerprints = load_fingerprints(args.state)
 
     print("Downloading IPLocate ip-to-country.csv.zip ...")
-    iplocate_zip, iplocate_sha, iplocate_http_ts = fetch_bytes(IPLOCATE_URL, MAX_ZIP_BYTES)
-    iplocate_v4, iplocate_v6, csv_name, csv_date = parse_iplocate_zip(iplocate_zip)
+    iplocate_zip, _ = fetch_bytes(IPLOCATE_URL, MAX_ZIP_BYTES)
+    iplocate_v4, iplocate_v6, csv_name, csv_sha = parse_iplocate_zip(iplocate_zip)
 
     print("Downloading china-operator-ip china.txt and china6.txt ...")
-    op_v4_bytes, op_v4_sha, op_v4_ts = fetch_bytes(OPERATOR_V4_URL, MAX_TEXT_BYTES)
-    op_v6_bytes, op_v6_sha, op_v6_ts = fetch_bytes(OPERATOR_V6_URL, MAX_TEXT_BYTES)
+    op_v4_bytes, op_v4_sha = fetch_bytes(OPERATOR_V4_URL, MAX_TEXT_BYTES)
+    op_v6_bytes, op_v6_sha = fetch_bytes(OPERATOR_V6_URL, MAX_TEXT_BYTES)
+
+    current_fingerprints = {
+        "ip-to-country.csv": csv_sha,
+        "china.txt": op_v4_sha,
+        "china6.txt": op_v6_sha,
+    }
+    changed_keys = fingerprints_changed(prev_fingerprints, current_fingerprints)
+
+    if not changed_keys and not args.force:
+        emit_summary(format_skipped_summary(current_fingerprints))
+        return
+
     op_v4 = parse_cidr_lines(op_v4_bytes.decode("utf-8"), 4)
     op_v6 = parse_cidr_lines(op_v6_bytes.decode("utf-8"), 6)
-
-    op_commit_ts = fetch_github_branch_timestamp(OPERATOR_COMMIT_API_URL)
-    iplocate_ts = csv_date or iplocate_http_ts
-    operator_ts = op_commit_ts or op_v4_ts or op_v6_ts
-
-    freshness_warnings = check_freshness(
-        {
-            f"IPLocate ({csv_name})": iplocate_ts,
-            "china-operator-ip (ip-lists)": operator_ts,
-        }
-    )
-    for warn in freshness_warnings:
-        print(f"::warning::{warn}")
 
     inter_v4, inter_v6 = compute_intersection(iplocate_v4, iplocate_v6, op_v4, op_v6)
     stats = validate_outputs(
@@ -825,10 +804,12 @@ def main() -> None:
         allow_large_change=args.allow_large_change,
     )
     write_outputs(args.out, inter_v4, inter_v6)
+    write_fingerprints(args.state, current_fingerprints)
 
     summary = format_summary(
         stats,
-        digests={"iplocate": iplocate_sha, "op_v4": op_v4_sha, "op_v6": op_v6_sha},
+        fingerprints=current_fingerprints,
+        changed_keys=changed_keys,
         upstream_counts={
             "iplocate_v4": len(iplocate_v4),
             "iplocate_v6": len(iplocate_v6),
@@ -836,14 +817,8 @@ def main() -> None:
             "op_v6": len(op_v6),
         },
         csv_name=csv_name,
-        source_timestamps={"iplocate": iplocate_ts, "operator": operator_ts},
-        freshness_warnings=freshness_warnings,
     )
-    print(summary)
-    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary_path:
-        with Path(summary_path).open("a", encoding="utf-8") as fh:
-            fh.write(summary + "\n")
+    emit_summary(summary)
 
 
 if __name__ == "__main__":

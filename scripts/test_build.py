@@ -1,21 +1,22 @@
+import hashlib
 import io
 import ipaddress
 import random
 import tempfile
 import unittest
 import zipfile
-from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
 import build as b
 
 
-def make_zip(entries: dict[str, bytes]) -> bytes:
+def make_zip(entries: dict[str, bytes], date_time: tuple[int, int, int, int, int, int] = (2026, 12, 25, 0, 0, 0)) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, content in entries.items():
-            zf.writestr(name, content)
+            info = zipfile.ZipInfo(name, date_time=date_time)
+            zf.writestr(info, content)
     return buf.getvalue()
 
 
@@ -106,7 +107,7 @@ class BuildTests(unittest.TestCase):
                 "network,continent_code,country_code,country_name\n1.1.1.0/24,OC,AU,Australia\n"
             )
 
-    def test_zip_validation_date_extraction_and_size_limits(self):
+    def test_zip_validation_csv_content_hash_and_size_limits(self):
         with self.assertRaises(ValueError):
             b.parse_iplocate_zip(b"not a zip")
 
@@ -126,22 +127,25 @@ class BuildTests(unittest.TestCase):
             b"1.2.4.0/24,AS,CN,China\n"
             b"240e::/20,AS,CN,China\n"
         )
-        v4, v6, name, dt = b.parse_iplocate_zip(
-            make_zip({"ip-to-country.csv": valid_csv}), max_csv_bytes=1024
-        )
-        self.assertEqual([str(n) for n in v4], ["1.2.4.0/24"])
-        self.assertEqual([str(n) for n in v6], ["240e::/20"])
-        self.assertEqual(name, "ip-to-country.csv")
-        self.assertIsNone(dt)
+        expected_csv_sha = hashlib.sha256(valid_csv).hexdigest()
 
-        dated_zip = make_zip({"ip-to-country-20261225.csv": valid_csv})
-        v4, v6, name, dt = b.parse_iplocate_zip(dated_zip, max_csv_bytes=1024)
-        self.assertEqual(name, "ip-to-country-20261225.csv")
-        self.assertEqual(dt, datetime(2026, 12, 25, tzinfo=timezone.utc))
+        zip_a = make_zip({"ip-to-country-20261224.csv": valid_csv}, date_time=(2026, 12, 24, 1, 0, 0))
+        zip_b = make_zip({"ip-to-country-20261225.csv": valid_csv}, date_time=(2026, 12, 25, 9, 30, 0))
+        self.assertNotEqual(zip_a, zip_b)
+
+        v4_a, v6_a, name_a, sha_a = b.parse_iplocate_zip(zip_a, max_csv_bytes=1024)
+        v4_b, v6_b, name_b, sha_b = b.parse_iplocate_zip(zip_b, max_csv_bytes=1024)
+        self.assertEqual([str(n) for n in v4_a], ["1.2.4.0/24"])
+        self.assertEqual([str(n) for n in v6_a], ["240e::/20"])
+        self.assertEqual(name_a, "ip-to-country-20261224.csv")
+        self.assertEqual(name_b, "ip-to-country-20261225.csv")
+        # Identical decompressed CSV content produces identical SHA-256 regardless of ZIP timestamp/name
+        self.assertEqual(sha_a, expected_csv_sha)
+        self.assertEqual(sha_b, expected_csv_sha)
 
         # Enforces decompressed size ceiling
         with self.assertRaises(ValueError):
-            b.parse_iplocate_zip(dated_zip, max_csv_bytes=20)
+            b.parse_iplocate_zip(zip_b, max_csv_bytes=20)
 
     def test_download_size_limit_and_lfs_rejection(self):
         with self.assertRaises(ValueError):
@@ -162,7 +166,6 @@ class BuildTests(unittest.TestCase):
                 b.fetch_bytes("https://example.invalid/file.zip", max_bytes=1024, retries=1)
 
     def test_dynamic_thresholds_churn_and_override(self):
-        # 2500 /16s (~163.8M IPs) and 600 /32 IPv6s
         base_v4 = [ipaddress.IPv4Network(f"{11 + i // 256}.{i % 256}.0.0/16") for i in range(2500)]
         base_v6 = [ipaddress.IPv6Network(f"2408:{i:x}::/32") for i in range(600)]
 
@@ -172,14 +175,14 @@ class BuildTests(unittest.TestCase):
         self.assertAlmostEqual(stats["v4_ips_delta"], -0.02, places=4)
         self.assertAlmostEqual(stats["v4_churn"], 0.02, places=4)
 
-        # Zero net delta, but 8% symmetric churn (100 removed + 100 different added) -> BLOCKED!
+        # Zero net delta, but 8% symmetric churn -> BLOCKED
         swapped_v4 = base_v4[100:] + [
             ipaddress.IPv4Network(f"{40 + i // 256}.{i % 256}.0.0/16") for i in range(100)
         ]
         with self.assertRaisesRegex(ValueError, "IPv4 address churn"):
             b.validate_outputs(swapped_v4, base_v6, baseline=(base_v4, base_v6))
 
-        # Zero net IPv6 delta, but 20% symmetric churn (60 removed + 60 different added) -> BLOCKED!
+        # Zero net IPv6 delta, but 20% symmetric churn -> BLOCKED
         swapped_v6 = base_v6[60:] + [
             ipaddress.IPv6Network(f"240e:{i:x}::/32") for i in range(60)
         ]
@@ -187,7 +190,7 @@ class BuildTests(unittest.TestCase):
             b.validate_outputs(base_v4, swapped_v6, baseline=(base_v4, base_v6))
 
         # >5% IPv4 address drop blocked
-        drop_v4 = base_v4[:-200]  # -8%
+        drop_v4 = base_v4[:-200]
         with self.assertRaisesRegex(ValueError, "IPv4 address count"):
             b.validate_outputs(drop_v4, base_v6, baseline=(base_v4, base_v6))
 
@@ -203,26 +206,33 @@ class BuildTests(unittest.TestCase):
         self.assertAlmostEqual(override_stats["v4_churn"], 0.08, places=4)
         self.assertAlmostEqual(override_stats["v6_churn"], 0.20, places=4)
 
-    def test_require_baseline_and_freshness_warnings(self):
+    def test_fingerprint_state_and_change_detection(self):
+        fp1 = {
+            "ip-to-country.csv": "aaa",
+            "china.txt": "bbb",
+            "china6.txt": "ccc",
+        }
+        self.assertEqual(b.fingerprints_changed(None, fp1), list(b.FINGERPRINT_KEYS))
+        self.assertEqual(b.fingerprints_changed(fp1, dict(fp1)), [])
+
+        fp2 = dict(fp1, **{"china6.txt": "ddd"})
+        self.assertEqual(b.fingerprints_changed(fp1, fp2), ["china6.txt"])
+
+        fp3 = dict(fp1, **{"ip-to-country.csv": "eee"})
+        self.assertEqual(b.fingerprints_changed(fp1, fp3), ["ip-to-country.csv"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "state" / "upstream-sha256.json"
+            self.assertIsNone(b.load_fingerprints(state_path))
+            b.write_fingerprints(state_path, fp1)
+            self.assertEqual(b.load_fingerprints(state_path), fp1)
+
+    def test_require_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
             empty_dir = Path(tmp)
             self.assertIsNone(b.load_baseline(empty_dir, require_baseline=False))
             with self.assertRaisesRegex(ValueError, "Required baseline file missing"):
                 b.load_baseline(empty_dir, require_baseline=True)
-
-        now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
-        fresh = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)  # 36h old
-        stale = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)  # 132h old
-        warnings = b.check_freshness({"fresh": fresh, "stale": stale, "unknown": None}, now=now)
-        self.assertEqual(len(warnings), 2)
-        self.assertTrue(any("stale" in w and "appears stale" in w for w in warnings))
-        self.assertTrue(any("unknown: freshness cannot be verified" in w for w in warnings))
-
-        ts = b.parse_github_commit_timestamp(
-            b'{"commit": {"committer": {"date": "2026-12-25T02:15:00Z"}}}'
-        )
-        self.assertEqual(ts, datetime(2026, 12, 25, 2, 15, tzinfo=timezone.utc))
-        self.assertIsNone(b.parse_github_commit_timestamp(b"{}"))
 
     def test_write_and_verify_dist(self):
         v4 = [ipaddress.IPv4Network("1.2.4.0/24")]
@@ -251,7 +261,6 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(loaded_v4, v4)
             self.assertEqual(loaded_v6, v6)
 
-        # Verify actual committed dist/ if present in repo
         if (b.DIST / "cn-ip.txt").exists():
             b.verify_dist(b.DIST)
 
