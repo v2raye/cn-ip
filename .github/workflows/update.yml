@@ -4,15 +4,20 @@ on:
   schedule:
     - cron: '30 21 * * *' # 05:30 Asia/Shanghai daily
   workflow_dispatch:
+    inputs:
+      allow_large_change:
+        description: 'Approve IPv4/IPv6 count or coverage change exceeding dynamic thresholds'
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main]
-    paths:
+    paths: &watched
       - 'scripts/**'
+      - 'dist/**'
       - '.github/workflows/update.yml'
   pull_request:
-    paths:
-      - 'scripts/**'
-      - '.github/workflows/update.yml'
+    paths: *watched
 
 permissions:
   contents: read
@@ -27,14 +32,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
-      - run: python3 -m unittest discover -s scripts
-      - run: python3 scripts/build.py
+      - name: Run unit tests and verify committed dist/
+        run: |
+          python3 -m unittest discover -s scripts -v
+          python3 scripts/build.py --verify-dist
+      - name: Verify live build against baseline
+        run: python3 scripts/build.py --out /tmp/cn-ip-pr-check --baseline dist
 
   publish:
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
@@ -43,16 +52,19 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: main
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.12'
       - name: Run tests and build intersection lists
+        env:
+          ALLOW_LARGE_CHANGE: ${{ inputs.allow_large_change }}
         run: |
-          python3 -m unittest discover -s scripts
+          python3 -m unittest discover -s scripts -v
           python3 scripts/build.py
+          python3 scripts/build.py --verify-dist
       - name: Commit and push if changed
         run: |
           git add dist/

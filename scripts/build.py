@@ -9,15 +9,19 @@ Sources:
 
 Output:
 Exact mathematical intersection (IPLocate CN ∩ china-operator-ip),
-with reserved/non-global ranges stripped and adjacent CIDRs collapsed.
+restricted to globally routable space (IPv6 2000::/3 minus IANA special-purpose
+blocks; IPv4 minus RFC 6890 special-purpose blocks), with adjacent CIDRs collapsed
+and dynamic change thresholds enforced against the previous published baseline.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import io
 import ipaddress
+import os
 import time
 import urllib.error
 import urllib.request
@@ -38,6 +42,13 @@ OPERATOR_V6_URL = (
     "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
 )
 
+CHUNK_SIZE = 65_536
+MAX_ZIP_BYTES = 50 * 1024 * 1024
+MAX_CSV_BYTES = 120 * 1024 * 1024
+MAX_TEXT_BYTES = 10 * 1024 * 1024
+TARGET_CSV_NAME = "ip-to-country.csv"
+
+# RFC 6890 / IANA IPv4 Special-Purpose Address Registry (non-globally-reachable)
 RESERVED_V4 = (
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -56,39 +67,111 @@ RESERVED_V4 = (
     "240.0.0.0/4",
 )
 
-RESERVED_V6 = (
-    "::/128",
-    "::1/128",
-    "::ffff:0:0/96",
-    "64:ff9b::/96",
-    "100::/64",
-    "2001::/23",
-    "2001:db8::/32",
-    "fc00::/7",
-    "fe80::/10",
-    "ff00::/8",
+# IPv6 policy: allowlist IANA Global Unicast Address Space (2000::/3),
+# then exclude IANA Special-Purpose non-globally-routable blocks inside 2000::/3.
+# This inherently excludes ::/128, ::1/128, ::ffff:0:0/96, 64:ff9b::/96,
+# 64:ff9b:1::/48, 100::/64, 5f00::/16, fc00::/7, fe80::/10, ff00::/8, etc.
+ALLOWED_V6_GUA = ("2000::/3",)
+RESERVED_V6_IN_GUA = (
+    "2001::/23",      # IETF Protocol Assignments (Teredo, Benchmarking, ORCHID, etc.)
+    "2001:db8::/32",  # Documentation (RFC 3849)
+    "2002::/16",      # 6to4 (RFC 3056 / RFC 7526)
+    "3fff::/20",      # Documentation (RFC 9637)
 )
 
 FORBIDDEN_TEST_IPS = (
+    "0.0.0.1",
     "10.0.0.1",
     "100.64.0.1",
     "127.0.0.1",
+    "169.254.1.1",
+    "172.16.0.1",
     "192.168.1.1",
     "1.1.1.1",
     "8.8.8.8",
     "149.154.167.50",
+    "::1",
+    "64:ff9b::1",
+    "64:ff9b:1::1",
+    "100::1",
+    "2001:db8::1",
+    "2002:0102:0304::1",
+    "3fff::1",
+    "5f00::1",
     "fc00::1",
     "fe80::1",
+    "ff02::1",
     "2606:4700:4700::1111",
     "2001:4860:4860::8888",
 )
 
+# Static sanity floors
 MIN_V4_CIDRS = 1000
 MIN_V4_IPS = 150_000_000
 MIN_V6_CIDRS = 500
+MIN_V6_IPS = 1 << 96  # At least equivalent to a /32
+
+# Dynamic delta limits against the previously published dist/ baseline
+MAX_V4_IP_DELTA = 0.05     # ±5% IPv4 address coverage
+MAX_V4_CIDR_DELTA = 0.15   # ±15% IPv4 CIDR count
+MAX_V6_CIDR_DELTA = 0.15   # ±15% IPv6 CIDR count
+MAX_V6_IP_DELTA = 0.15     # ±15% IPv6 address coverage
+
+HEADER_LINES = (
+    "# Mainland China IP Intersection (IPLocate CN ∩ china-operator-ip)",
+    "# IP address data powered by IPLocate.io (https://www.iplocate.io) under CC BY-SA 4.0",
+    "# Operator BGP routes from gaoyifan/china-operator-ip under MIT",
+)
 
 
-def fetch_bytes(url: str, retries: int = 4, timeout: int = 60) -> bytes:
+class BoundedReader(io.RawIOBase):
+    """Wrap a binary stream and fail if more than max_bytes are read."""
+
+    def __init__(self, stream: io.BufferedIOBase, max_bytes: int, label: str) -> None:
+        self._stream = stream
+        self._max_bytes = max_bytes
+        self._label = label
+        self.total_read = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._stream.read(CHUNK_SIZE if size is None or size < 0 else size)
+        if not chunk:
+            return b""
+        self.total_read += len(chunk)
+        if self.total_read > self._max_bytes:
+            raise ValueError(
+                f"{self._label} exceeded maximum size limit ({self._max_bytes} bytes)"
+            )
+        return chunk
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        data = self.read(len(b))
+        n = len(data)
+        b[:n] = data
+        return n
+
+
+def read_limited_stream(stream: io.BufferedIOBase, max_bytes: int, label: str) -> bytes:
+    buf = bytearray()
+    while True:
+        chunk = stream.read(CHUNK_SIZE)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError(f"{label} exceeded maximum size limit ({max_bytes} bytes)")
+    return bytes(buf)
+
+
+def fetch_bytes(
+    url: str,
+    max_bytes: int,
+    retries: int = 4,
+    timeout: int = 60,
+) -> tuple[bytes, str]:
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "v2raye-cn-ip/1.0", "Accept": "*/*"},
@@ -97,10 +180,20 @@ def fetch_bytes(url: str, retries: int = 4, timeout: int = 60) -> bytes:
     for attempt in range(1, retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data = resp.read()
+                content_length = resp.headers.get("Content-Length")
+                if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                    raise ValueError(
+                        f"Download {url} Content-Length {content_length} exceeds limit {max_bytes}"
+                    )
+                data = read_limited_stream(resp, max_bytes, url)
+            if not data:
+                raise RuntimeError(f"Empty download from {url}")
             if data.startswith(b"version https://git-lfs.github.com/"):
                 raise RuntimeError(f"Received Git LFS pointer instead of data: {url}")
-            return data
+            digest = hashlib.sha256(data).hexdigest()
+            return data, digest
+        except ValueError:
+            raise
         except (urllib.error.URLError, TimeoutError, OSError, RuntimeError) as err:
             last_err = err
             if attempt == retries:
@@ -186,7 +279,9 @@ def intervals_to_nets(
     return list(ipaddress.collapse_addresses(nets))
 
 
-def parse_cidr_lines(text: str, version: int) -> list[ipaddress.IPv4Network] | list[ipaddress.IPv6Network]:
+def parse_cidr_lines(
+    text: str, version: int
+) -> list[ipaddress.IPv4Network] | list[ipaddress.IPv6Network]:
     nets = []
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
@@ -196,16 +291,26 @@ def parse_cidr_lines(text: str, version: int) -> list[ipaddress.IPv4Network] | l
         if net.version != version:
             raise ValueError(f"Expected IPv{version} CIDR, got {line}")
         nets.append(net)
+    if not nets:
+        raise ValueError(f"Empty IPv{version} CIDR input")
     return nets
 
 
-def parse_iplocate_cn_csv(csv_text: str) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
+def parse_iplocate_cn_csv_stream(
+    text_stream: io.TextIOBase,
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
     v4: list[ipaddress.IPv4Network] = []
     v6: list[ipaddress.IPv6Network] = []
-    reader = csv.DictReader(io.StringIO(csv_text))
-    if not reader.fieldnames or "network" not in reader.fieldnames or "country_code" not in reader.fieldnames:
+    reader = csv.DictReader(text_stream)
+    if (
+        not reader.fieldnames
+        or "network" not in reader.fieldnames
+        or "country_code" not in reader.fieldnames
+    ):
         raise ValueError(f"Unexpected IPLocate CSV header: {reader.fieldnames}")
+    row_count = 0
     for row in reader:
+        row_count += 1
         if (row.get("country_code") or "").strip().upper() != "CN":
             continue
         raw_net = (row.get("network") or "").strip()
@@ -216,15 +321,52 @@ def parse_iplocate_cn_csv(csv_text: str) -> tuple[list[ipaddress.IPv4Network], l
             v4.append(net)
         else:
             v6.append(net)
+    if row_count == 0 or (not v4 and not v6):
+        raise ValueError("IPLocate CSV contained no CN records")
     return v4, v6
 
 
-def extract_iplocate_csv(zip_bytes: bytes) -> str:
-    with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
-        csv_names = [name for name in zf.namelist() if name.lower().endswith(".csv")]
-        if not csv_names:
-            raise RuntimeError(f"No CSV file inside zip: {zf.namelist()}")
-        return zf.read(csv_names[0]).decode("utf-8-sig")
+def parse_iplocate_cn_csv(
+    csv_text: str,
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
+    return parse_iplocate_cn_csv_stream(io.StringIO(csv_text))
+
+
+def parse_iplocate_zip(
+    zip_bytes: bytes,
+    max_csv_bytes: int = MAX_CSV_BYTES,
+    expected_filename: str = TARGET_CSV_NAME,
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    except zipfile.BadZipFile as err:
+        raise ValueError(f"Invalid IPLocate ZIP archive: {err}") from err
+
+    with zf:
+        csv_infos = [
+            info
+            for info in zf.infolist()
+            if not info.is_dir() and Path(info.filename).name.lower().endswith(".csv")
+        ]
+        if len(csv_infos) != 1:
+            raise ValueError(
+                f"Expected exactly 1 CSV in ZIP, found {[i.filename for i in csv_infos]}"
+            )
+        target = csv_infos[0]
+        if Path(target.filename).name.lower() != expected_filename.lower():
+            raise ValueError(
+                f"Unexpected CSV filename in ZIP: {target.filename} (expected {expected_filename})"
+            )
+        if target.file_size > max_csv_bytes:
+            raise ValueError(
+                f"Declared CSV size {target.file_size} exceeds limit {max_csv_bytes}"
+            )
+        with zf.open(target, "r") as raw_member:
+            bounded = BoundedReader(raw_member, max_csv_bytes, target.filename)
+            text_stream = io.TextIOWrapper(
+                io.BufferedReader(bounded), encoding="utf-8-sig", newline=""
+            )
+            return parse_iplocate_cn_csv_stream(text_stream)
 
 
 def compute_intersection(
@@ -234,35 +376,118 @@ def compute_intersection(
     operator_v6: list[ipaddress.IPv6Network],
 ) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
     res_v4 = nets_to_intervals([ipaddress.IPv4Network(x) for x in RESERVED_V4])
-    res_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in RESERVED_V6])
+    allowed_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in ALLOWED_V6_GUA])
+    res_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in RESERVED_V6_IN_GUA])
 
     inter_v4 = subtract_intervals(
         intersect_intervals(nets_to_intervals(iplocate_v4), nets_to_intervals(operator_v4)),
         res_v4,
     )
     inter_v6 = subtract_intervals(
-        intersect_intervals(nets_to_intervals(iplocate_v6), nets_to_intervals(operator_v6)),
+        intersect_intervals(
+            intersect_intervals(nets_to_intervals(iplocate_v6), nets_to_intervals(operator_v6)),
+            allowed_v6,
+        ),
         res_v6,
     )
     return intervals_to_nets(inter_v4, 4), intervals_to_nets(inter_v6, 6)
 
 
+def check_delta(
+    label: str, old_val: int, new_val: int, max_delta: float
+) -> tuple[float, str | None]:
+    if old_val <= 0:
+        return 0.0, None
+    ratio = (new_val - old_val) / old_val
+    if abs(ratio) > max_delta:
+        return (
+            ratio,
+            f"{label} changed by {ratio:+.2%} ({old_val:,} -> {new_val:,}), exceeding ±{max_delta:.0%}",
+        )
+    return ratio, None
+
+
 def validate_outputs(
-    v4: list[ipaddress.IPv4Network], v6: list[ipaddress.IPv6Network]
-) -> None:
+    v4: list[ipaddress.IPv4Network],
+    v6: list[ipaddress.IPv6Network],
+    baseline: tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]] | None = None,
+    allow_large_change: bool = False,
+) -> dict[str, float | int]:
     if len(v4) < MIN_V4_CIDRS:
         raise ValueError(f"IPv4 CIDR count too low: {len(v4)} < {MIN_V4_CIDRS}")
     total_v4_ips = sum(net.num_addresses for net in v4)
     if total_v4_ips < MIN_V4_IPS:
-        raise ValueError(f"IPv4 total IP count too low: {total_v4_ips} < {MIN_V4_IPS}")
+        raise ValueError(f"IPv4 total IP count too low: {total_v4_ips:,} < {MIN_V4_IPS:,}")
     if len(v6) < MIN_V6_CIDRS:
         raise ValueError(f"IPv6 CIDR count too low: {len(v6)} < {MIN_V6_CIDRS}")
+    total_v6_ips = sum(net.num_addresses for net in v6)
+    if total_v6_ips < MIN_V6_IPS:
+        raise ValueError(f"IPv6 total address coverage too low: {total_v6_ips} < {MIN_V6_IPS}")
 
     for raw_ip in FORBIDDEN_TEST_IPS:
         addr = ipaddress.ip_address(raw_ip)
         nets = v4 if addr.version == 4 else v6
         if any(addr in net for net in nets):
             raise ValueError(f"Forbidden IP matched output: {raw_ip}")
+
+    stats: dict[str, float | int] = {
+        "v4_cidrs": len(v4),
+        "v4_ips": total_v4_ips,
+        "v6_cidrs": len(v6),
+        "v6_ips": total_v6_ips,
+    }
+
+    if baseline is not None:
+        old_v4, old_v6 = baseline
+        old_v4_ips = sum(n.num_addresses for n in old_v4)
+        old_v6_ips = sum(n.num_addresses for n in old_v6)
+        stats["old_v4_cidrs"] = len(old_v4)
+        stats["old_v4_ips"] = old_v4_ips
+        stats["old_v6_cidrs"] = len(old_v6)
+        stats["old_v6_ips"] = old_v6_ips
+
+        checks = [
+            ("v4_cidrs_delta", "IPv4 CIDR count", len(old_v4), len(v4), MAX_V4_CIDR_DELTA),
+            ("v4_ips_delta", "IPv4 address count", old_v4_ips, total_v4_ips, MAX_V4_IP_DELTA),
+            ("v6_cidrs_delta", "IPv6 CIDR count", len(old_v6), len(v6), MAX_V6_CIDR_DELTA),
+            ("v6_ips_delta", "IPv6 address coverage", old_v6_ips, total_v6_ips, MAX_V6_IP_DELTA),
+        ]
+        violations: list[str] = []
+        for key, label, old_val, new_val, limit in checks:
+            ratio, err = check_delta(label, old_val, new_val, limit)
+            stats[key] = ratio
+            if err:
+                violations.append(err)
+
+        if violations:
+            msg = "Dynamic threshold exceeded:\n  - " + "\n  - ".join(violations)
+            if allow_large_change:
+                print(f"WARNING (override enabled): {msg}")
+            else:
+                raise ValueError(
+                    msg + "\nSet ALLOW_LARGE_CHANGE=1 or --allow-large-change to approve."
+                )
+
+    return stats
+
+
+def render_outputs(
+    v4: list[ipaddress.IPv4Network], v6: list[ipaddress.IPv6Network]
+) -> dict[str, str]:
+    v4_txt = [str(n) for n in v4]
+    v6_txt = [str(n) for n in v6]
+    v4_surge = [f"IP-CIDR,{n},no-resolve" for n in v4]
+    v6_surge = [f"IP-CIDR6,{n},no-resolve" for n in v6]
+    header = list(HEADER_LINES)
+    raw = {
+        "cn-ipv4.txt": v4_txt,
+        "cn-ipv6.txt": v6_txt,
+        "cn-ip.txt": v4_txt + v6_txt,
+        "surge-cn-ipv4.list": header + v4_surge,
+        "surge-cn-ipv6.list": header + v6_surge,
+        "surge-cn-ip.list": header + v4_surge + v6_surge,
+    }
+    return {name: "\n".join(lines) + "\n" for name, lines in raw.items()}
 
 
 def write_outputs(
@@ -271,54 +496,153 @@ def write_outputs(
     v6: list[ipaddress.IPv6Network],
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    header = [
-        "# Mainland China IP Intersection (IPLocate CN ∩ china-operator-ip)",
-        "# IP address data powered by IPLocate.io (https://www.iplocate.io) under CC BY-SA 4.0",
-        "# Operator BGP routes from gaoyifan/china-operator-ip under MIT",
-    ]
-    v4_txt = [str(n) for n in v4]
-    v6_txt = [str(n) for n in v6]
-    v4_surge = [f"IP-CIDR,{n},no-resolve" for n in v4]
-    v6_surge = [f"IP-CIDR6,{n},no-resolve" for n in v6]
+    for name, content in render_outputs(v4, v6).items():
+        (out_dir / name).write_text(content, encoding="utf-8")
 
-    files = {
-        "cn-ipv4.txt": v4_txt,
-        "cn-ipv6.txt": v6_txt,
-        "cn-ip.txt": v4_txt + v6_txt,
-        "surge-cn-ipv4.list": header + v4_surge,
-        "surge-cn-ipv6.list": header + v6_surge,
-        "surge-cn-ip.list": header + v4_surge + v6_surge,
-    }
-    for name, lines in files.items():
-        (out_dir / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+def load_baseline(
+    baseline_dir: Path,
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]] | None:
+    v4_file = baseline_dir / "cn-ipv4.txt"
+    v6_file = baseline_dir / "cn-ipv6.txt"
+    if not (v4_file.exists() and v6_file.exists()):
+        return None
+    v4 = parse_cidr_lines(v4_file.read_text(encoding="utf-8"), 4)
+    v6 = parse_cidr_lines(v6_file.read_text(encoding="utf-8"), 6)
+    return v4, v6
+
+
+def verify_dist(dist_dir: Path) -> None:
+    baseline = load_baseline(dist_dir)
+    if baseline is None:
+        raise ValueError(f"Missing baseline files in {dist_dir}")
+    v4, v6 = baseline
+    if v4 != list(ipaddress.collapse_addresses(v4)):
+        raise ValueError("dist/cn-ipv4.txt is not canonically sorted/collapsed")
+    if v6 != list(ipaddress.collapse_addresses(v6)):
+        raise ValueError("dist/cn-ipv6.txt is not canonically sorted/collapsed")
+
+    # Ensure no reserved/non-GUA ranges exist in committed dist files
+    res_v4 = nets_to_intervals([ipaddress.IPv4Network(x) for x in RESERVED_V4])
+    allowed_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in ALLOWED_V6_GUA])
+    res_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in RESERVED_V6_IN_GUA])
+    if intersect_intervals(nets_to_intervals(v4), res_v4):
+        raise ValueError("dist/cn-ipv4.txt contains reserved IPv4 addresses")
+    v6_iv = nets_to_intervals(v6)
+    if subtract_intervals(v6_iv, allowed_v6) or intersect_intervals(v6_iv, res_v6):
+        raise ValueError("dist/cn-ipv6.txt contains non-GUA or reserved IPv6 addresses")
+
+    validate_outputs(v4, v6)
+    expected = render_outputs(v4, v6)
+    for name, content in expected.items():
+        path = dist_dir / name
+        if not path.exists():
+            raise ValueError(f"Missing output file: {path}")
+        if path.read_text(encoding="utf-8") != content:
+            raise ValueError(f"Inconsistent serialization in {path}")
+    print(f"Verified {dist_dir}: v4={len(v4)} CIDRs, v6={len(v6)} CIDRs (all 6 files consistent)")
+
+
+def format_summary(
+    stats: dict[str, float | int],
+    digests: dict[str, str],
+    upstream_counts: dict[str, int],
+) -> str:
+    def fmt_row(label: str, cur_key: str, old_key: str, delta_key: str) -> str:
+        cur = int(stats[cur_key])
+        if old_key in stats:
+            old = int(stats[old_key])
+            delta = float(stats[delta_key])
+            return f"| {label} | {old:,} | {cur:,} | {delta:+.2%} |"
+        return f"| {label} | - | {cur:,} | initial |"
+
+    lines = [
+        "## Mainland China IP Intersection Summary",
+        "",
+        "| Metric | Previous | Current | Delta |",
+        "| --- | ---: | ---: | ---: |",
+        fmt_row("IPv4 CIDRs", "v4_cidrs", "old_v4_cidrs", "v4_cidrs_delta"),
+        fmt_row("IPv4 Addresses", "v4_ips", "old_v4_ips", "v4_ips_delta"),
+        fmt_row("IPv6 CIDRs", "v6_cidrs", "old_v6_cidrs", "v6_cidrs_delta"),
+        fmt_row("IPv6 Addresses (/128)", "v6_ips", "old_v6_ips", "v6_ips_delta"),
+        "",
+        "### Upstream Sources",
+        "",
+        "| Source | Count | SHA-256 |",
+        "| --- | --- | --- |",
+        f"| IPLocate CN | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | `{digests['iplocate']}` |",
+        f"| china-operator-ip (IPv4) | {upstream_counts['op_v4']:,} | `{digests['op_v4']}` |",
+        f"| china-operator-ip (IPv6) | {upstream_counts['op_v6']:,} | `{digests['op_v6']}` |",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build mainland China IPv4 & IPv6 intersection lists.")
+    parser = argparse.ArgumentParser(
+        description="Build mainland China IPv4 & IPv6 intersection lists."
+    )
     parser.add_argument("--out", type=Path, default=DIST, help="Output directory (default: dist/)")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Baseline directory for dynamic delta check (defaults to --out)",
+    )
+    parser.add_argument(
+        "--allow-large-change",
+        action="store_true",
+        default=os.environ.get("ALLOW_LARGE_CHANGE", "").strip().lower() in ("1", "true", "yes"),
+        help="Approve changes exceeding dynamic delta thresholds",
+    )
+    parser.add_argument(
+        "--verify-dist",
+        action="store_true",
+        help="Verify committed files in --out without downloading upstream data",
+    )
     args = parser.parse_args()
 
+    if args.verify_dist:
+        verify_dist(args.out)
+        return
+
+    baseline_dir = args.baseline if args.baseline is not None else args.out
+    baseline = load_baseline(baseline_dir)
+
     print("Downloading IPLocate ip-to-country.csv.zip ...")
-    iplocate_csv = extract_iplocate_csv(fetch_bytes(IPLOCATE_URL))
-    iplocate_v4, iplocate_v6 = parse_iplocate_cn_csv(iplocate_csv)
+    iplocate_zip, iplocate_sha = fetch_bytes(IPLOCATE_URL, MAX_ZIP_BYTES)
+    iplocate_v4, iplocate_v6 = parse_iplocate_zip(iplocate_zip)
 
     print("Downloading china-operator-ip china.txt and china6.txt ...")
-    op_v4 = parse_cidr_lines(fetch_bytes(OPERATOR_V4_URL).decode("utf-8"), 4)
-    op_v6 = parse_cidr_lines(fetch_bytes(OPERATOR_V6_URL).decode("utf-8"), 6)
+    op_v4_bytes, op_v4_sha = fetch_bytes(OPERATOR_V4_URL, MAX_TEXT_BYTES)
+    op_v6_bytes, op_v6_sha = fetch_bytes(OPERATOR_V6_URL, MAX_TEXT_BYTES)
+    op_v4 = parse_cidr_lines(op_v4_bytes.decode("utf-8"), 4)
+    op_v6 = parse_cidr_lines(op_v6_bytes.decode("utf-8"), 6)
 
     inter_v4, inter_v6 = compute_intersection(iplocate_v4, iplocate_v6, op_v4, op_v6)
-    validate_outputs(inter_v4, inter_v6)
+    stats = validate_outputs(
+        inter_v4,
+        inter_v6,
+        baseline=baseline,
+        allow_large_change=args.allow_large_change,
+    )
     write_outputs(args.out, inter_v4, inter_v6)
 
-    v4_ips = sum(n.num_addresses for n in inter_v4)
-    print(
-        f"IPLocate CN: v4={len(iplocate_v4)}, v6={len(iplocate_v6)} | "
-        f"china-operator-ip: v4={len(op_v4)}, v6={len(op_v6)}"
+    summary = format_summary(
+        stats,
+        digests={"iplocate": iplocate_sha, "op_v4": op_v4_sha, "op_v6": op_v6_sha},
+        upstream_counts={
+            "iplocate_v4": len(iplocate_v4),
+            "iplocate_v6": len(iplocate_v6),
+            "op_v4": len(op_v4),
+            "op_v6": len(op_v6),
+        },
     )
-    print(
-        f"Intersection: v4={len(inter_v4)} CIDRs ({v4_ips:,} IPs), "
-        f"v6={len(inter_v6)} CIDRs, total={len(inter_v4) + len(inter_v6)} CIDRs"
-    )
+    print(summary)
+    summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_path:
+        with Path(summary_path).open("a", encoding="utf-8") as fh:
+            fh.write(summary + "\n")
 
 
 if __name__ == "__main__":
