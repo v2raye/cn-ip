@@ -473,21 +473,39 @@ def validate_outputs(
     return stats
 
 
+def parse_mixed_cidr_lines(
+    text: str,
+) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
+    v4: list[ipaddress.IPv4Network] = []
+    v6: list[ipaddress.IPv6Network] = []
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        net = ipaddress.ip_network(line, strict=False)
+        if net.version == 4:
+            v4.append(net)
+        else:
+            v6.append(net)
+    if not v4 or not v6:
+        raise ValueError(f"Expected both IPv4 and IPv6 CIDRs, got v4={len(v4)}, v6={len(v6)}")
+    return v4, v6
+
+
 def render_outputs(
     v4: list[ipaddress.IPv4Network], v6: list[ipaddress.IPv6Network]
 ) -> dict[str, str]:
     v4_txt = [str(n) for n in v4]
     v6_txt = [str(n) for n in v6]
-    v4_surge = [f"IP-CIDR,{n},no-resolve" for n in v4]
-    v6_surge = [f"IP-CIDR6,{n},no-resolve" for n in v6]
+    v4_surge = [f"IP-CIDR,{n}" for n in v4]
+    v6_surge = [f"IP-CIDR6,{n}" for n in v6]
+    v4_surge_nr = [f"IP-CIDR,{n},no-resolve" for n in v4]
+    v6_surge_nr = [f"IP-CIDR6,{n},no-resolve" for n in v6]
     header = list(HEADER_LINES)
     raw = {
-        "cn-ipv4.txt": v4_txt,
-        "cn-ipv6.txt": v6_txt,
         "cn-ip.txt": v4_txt + v6_txt,
-        "surge-cn-ipv4.list": header + v4_surge,
-        "surge-cn-ipv6.list": header + v6_surge,
         "surge-cn-ip.list": header + v4_surge + v6_surge,
+        "surge-cn-ip-no-resolve.list": header + v4_surge_nr + v6_surge_nr,
     }
     return {name: "\n".join(lines) + "\n" for name, lines in raw.items()}
 
@@ -498,51 +516,52 @@ def write_outputs(
     v6: list[ipaddress.IPv6Network],
 ) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, content in render_outputs(v4, v6).items():
+    rendered = render_outputs(v4, v6)
+    for name, content in rendered.items():
         (out_dir / name).write_text(content, encoding="utf-8")
 
 
 def load_baseline(
     baseline_dir: Path,
 ) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]] | None:
-    v4_file = baseline_dir / "cn-ipv4.txt"
-    v6_file = baseline_dir / "cn-ipv6.txt"
-    if not (v4_file.exists() and v6_file.exists()):
+    combined_file = baseline_dir / "cn-ip.txt"
+    if not combined_file.exists():
         return None
-    v4 = parse_cidr_lines(v4_file.read_text(encoding="utf-8"), 4)
-    v6 = parse_cidr_lines(v6_file.read_text(encoding="utf-8"), 6)
-    return v4, v6
+    return parse_mixed_cidr_lines(combined_file.read_text(encoding="utf-8"))
 
 
 def verify_dist(dist_dir: Path) -> None:
     baseline = load_baseline(dist_dir)
     if baseline is None:
-        raise ValueError(f"Missing baseline files in {dist_dir}")
+        raise ValueError(f"Missing baseline file in {dist_dir}")
     v4, v6 = baseline
     if v4 != list(ipaddress.collapse_addresses(v4)):
-        raise ValueError("dist/cn-ipv4.txt is not canonically sorted/collapsed")
+        raise ValueError("dist/cn-ip.txt IPv4 section is not canonically sorted/collapsed")
     if v6 != list(ipaddress.collapse_addresses(v6)):
-        raise ValueError("dist/cn-ipv6.txt is not canonically sorted/collapsed")
+        raise ValueError("dist/cn-ip.txt IPv6 section is not canonically sorted/collapsed")
 
     # Ensure no reserved/non-GUA ranges exist in committed dist files
     res_v4 = nets_to_intervals([ipaddress.IPv4Network(x) for x in RESERVED_V4])
     allowed_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in ALLOWED_V6_GUA])
     res_v6 = nets_to_intervals([ipaddress.IPv6Network(x) for x in RESERVED_V6_IN_GUA])
     if intersect_intervals(nets_to_intervals(v4), res_v4):
-        raise ValueError("dist/cn-ipv4.txt contains reserved IPv4 addresses")
+        raise ValueError("dist/cn-ip.txt contains reserved IPv4 addresses")
     v6_iv = nets_to_intervals(v6)
     if subtract_intervals(v6_iv, allowed_v6) or intersect_intervals(v6_iv, res_v6):
-        raise ValueError("dist/cn-ipv6.txt contains non-GUA or reserved IPv6 addresses")
+        raise ValueError("dist/cn-ip.txt contains non-GUA or reserved IPv6 addresses")
 
     validate_outputs(v4, v6)
     expected = render_outputs(v4, v6)
+    actual_files = {p.name for p in dist_dir.iterdir() if p.is_file()}
+    if actual_files != set(expected):
+        raise ValueError(
+            f"Unexpected files in {dist_dir}: expected {sorted(expected)}, got {sorted(actual_files)}"
+        )
     for name, content in expected.items():
         path = dist_dir / name
-        if not path.exists():
-            raise ValueError(f"Missing output file: {path}")
         if path.read_text(encoding="utf-8") != content:
             raise ValueError(f"Inconsistent serialization in {path}")
-    print(f"Verified {dist_dir}: v4={len(v4)} CIDRs, v6={len(v6)} CIDRs (all 6 files consistent)")
+    print(f"Verified {dist_dir}: v4={len(v4)} CIDRs, v6={len(v6)} CIDRs (all {len(expected)} files consistent)")
 
 
 def format_summary(

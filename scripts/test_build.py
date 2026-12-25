@@ -184,18 +184,34 @@ class BuildTests(unittest.TestCase):
         self.assertLess(override_stats["v4_ips_delta"], -0.05)
 
     def test_write_and_verify_dist(self):
-        base_v4 = [ipaddress.IPv4Network(f"{11 + i // 256}.{i % 256}.0.0/16") for i in range(2500)]
-        base_v6 = [ipaddress.IPv6Network(f"2408:{i:x}::/32") for i in range(600)]
-        base_v4 = list(ipaddress.collapse_addresses(base_v4))
-        base_v6 = list(ipaddress.collapse_addresses(base_v6))
+        v4 = [ipaddress.IPv4Network("1.2.4.0/24")]
+        v6 = [ipaddress.IPv6Network("240e::/20")]
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            b.write_outputs(out, base_v4, base_v6)
-            # Note: synthetic 11..20/16 merges into fewer CIDRs, so test write/render directly
-            self.assertIn("IPLocate.io", (out / "surge-cn-ip.list").read_text())
+            b.write_outputs(out, v4, v6)
+            self.assertEqual(
+                {p.name for p in out.iterdir()},
+                {"cn-ip.txt", "surge-cn-ip.list", "surge-cn-ip-no-resolve.list"},
+            )
+            self.assertEqual((out / "cn-ip.txt").read_text(), "1.2.4.0/24\n240e::/20\n")
+
+            plain = (out / "surge-cn-ip.list").read_text()
+            self.assertIn("IPLocate.io", plain)
+            self.assertIn("IP-CIDR,1.2.4.0/24\n", plain)
+            self.assertIn("IP-CIDR6,240e::/20\n", plain)
+            self.assertNotIn(",no-resolve", plain)
+
+            no_res = (out / "surge-cn-ip-no-resolve.list").read_text()
+            self.assertIn("IPLocate.io", no_res)
+            self.assertIn("IP-CIDR,1.2.4.0/24,no-resolve\n", no_res)
+            self.assertIn("IP-CIDR6,240e::/20,no-resolve\n", no_res)
+
+            loaded_v4, loaded_v6 = b.load_baseline(out)
+            self.assertEqual(loaded_v4, v4)
+            self.assertEqual(loaded_v6, v6)
 
         # Verify actual committed dist/ if present in repo
-        if (b.DIST / "cn-ipv4.txt").exists():
+        if (b.DIST / "cn-ip.txt").exists():
             b.verify_dist(b.DIST)
 
 
