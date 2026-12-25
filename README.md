@@ -4,22 +4,22 @@
 
 ## 数据源与生成逻辑
 
-每天北京时间 05:30 检查上游。先取 IPLocate CN 和 china-operator-ip 的交集，再按地址区间与以下四库逐一求交集。仅保留四库均标记为中国大陆的部分，排除港澳台、未知及缺失范围，再无损合并 CIDR。数据库一致不保证设备实际物理位置。
+每天北京时间 `05:30` 通过 GitHub Actions 自动拉取以下两个每日更新的上游数据源，并计算精确网段交集（`IPLocate CN ∩ china-operator-ip`）：
 
-| 输入 | 文件 |
-| --- | --- |
-| [IPLocate](https://github.com/iplocate/ip-address-databases) | IP-to-Country CSV |
-| [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) | china.txt、china6.txt |
-| [DB-IP Country Lite](https://db-ip.com/db/download/ip-to-country-lite) | 最新发布的双栈 CSV |
-| [MaxMind GeoLite2 Country](https://www.maxmind.com/) | 经 sapics 转换的 IPv4、IPv6 CSV |
-| [sapics server-country](https://github.com/sapics/ip-location-db) | IPv4、IPv6 CSV |
-| [ip2region](https://github.com/lionsoul2014/ip2region) | ipv4_source.txt、ipv6_source.txt，额外排除港澳台省级标记 |
+| 输入 | 文件 | 许可 |
+| --- | --- | --- |
+| [IPLocate.io](https://www.iplocate.io)（[iplocate/ip-address-databases](https://github.com/iplocate/ip-address-databases)） | `ip-to-country.csv.zip`（流式解压，筛选 `country_code == CN`） | CC BY-SA 4.0 |
+| [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) | `ip-lists` 分支的 `china.txt`、`china6.txt` | MIT |
 
-每次下载并核对 10 个数据文件及 `scripts/build.py` 的 SHA-256。压缩文件按解压后的内容计算。任一变化即重新计算，若交集未变则仅更新指纹。全部不变且产物校验通过时跳过重建。手动 `force` 可强制重建。下载、解析或安全检查失败时不发布，不降级为少数库过滤。
-
-每个地址必须同时通过原始双源和四个定位库。任一库判为非大陆、国家代码未知或没有覆盖的区间均剔除。仅剔除有分歧的部分，保留同一网段内其余一致的地址。`force` 和 `allow_large_change` 均不能绕过地理过滤。
-
-`state/upstream-sha256.json` 的 `outputs` 字段保存三个发布文件的 SHA-256。跳过重建前和 `--verify-dist` 时均核对文件原始字节。指纹不符时离线校验报错，正常构建重新计算。基准文件缺失或不可解析时，自动发布仍会中止。自定义输出目录需显式指定目录外的 `--state` 才启用指纹校验。
+生成与安全校验流程：
+- **精确双源交集**：仅保留两个数据源同时确认属于中国大陆（CN）的 IPv4 / IPv6 地址区间，兼顾低误伤与国内云厂商/运营商覆盖，再无损合并为最简 CIDR；
+- **地址空间严格过滤**：
+  - IPv4 剔除 RFC 6890 / IANA 全部私网、CGNAT、保留与组播网段；
+  - IPv6 先限定 IANA 全球单播空间 `2000::/3`，再剔除 `2001::/23`、`2001:db8::/32`、`2002::/16`、`3fff::/20` 等特殊用途段；
+  - 所有 CIDR 均启用 `strict=True` 严格解析；
+- **内容指纹与产物校验**：`state/upstream-sha256.json` 记录解压后的 `ip-to-country.csv`、`china.txt`、`china6.txt`、`scripts/build.py` 以及三个输出文件（`outputs`）的 SHA-256。全部未变且产物字节校验通过时跳过重建；任一变化或产物校验不符时重新计算；下载或安全检查失败时保留原规则与原指纹；
+- **动态异常与集合置换熔断**：对比 `dist/cn-ip.txt` 基线（自动发布强制要求基线存在），检测净变化与对称差变更率 `(新增 + 移除) / 上一版总量`（IPv4 净变化与变更率 `≤ 5%`、IPv4/IPv6 网段数 `±15%`、IPv6 覆盖与变更率 `≤ 15%`），正常大幅变更可在 Actions 手动勾选 `allow_large_change` 放行；
+- **防篡改与隔离**：PR 校验禁止直接手改 `dist/` 与 `state/`；输出目录存在多余文件时明确报错中止；自定义 `--out` 未显式指定 `--state` 时自动隔离仓库状态。
 
 ## 订阅链接
 
@@ -52,7 +52,4 @@ python3 scripts/build.py
 
 - IP address data powered by [IPLocate.io](https://www.iplocate.io) ([iplocate/ip-address-databases](https://github.com/iplocate/ip-address-databases)), licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 - Operator BGP IP lists from [gaoyifan/china-operator-ip](https://github.com/gaoyifan/china-operator-ip) (MIT License).
-- IP Geolocation by [DB-IP](https://db-ip.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
-- This product includes GeoLite Data created by [MaxMind](https://www.maxmind.com/), available under the [GeoLite EULA](https://www.maxmind.com/en/geolite/eula). CSV conversion and server-country (PDDL) by [sapics](https://github.com/sapics/ip-location-db).
-- Additional region filtering uses [ip2region](https://github.com/lionsoul2014/ip2region/blob/master/LICENSE.md).
 - Derived IP lists in `dist/` are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); build scripts in `scripts/` are under the MIT License.

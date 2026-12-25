@@ -7,15 +7,13 @@ Sources:
 2. china-operator-ip (MIT)
    https://github.com/gaoyifan/china-operator-ip
 
-3. DB-IP, GeoLite2, sapics server-country and ip2region (CN only)
-
 Update flow:
 - Download upstream files and compute SHA-256 of the decompressed
-  ip-to-country.csv, china.txt, china6.txt, all seven filter files and this script.
+  ip-to-country.csv, china.txt, china6.txt, and this script.
 - Compare against state/upstream-sha256.json:
-  - All identical -> skip rebuild and exit 0.
-  - Any changed -> rebuild intersection, run all safety checks, then write
-    updated dist/ files and state/upstream-sha256.json.
+  - All identical and published dist/ hashes match -> skip rebuild and exit 0.
+  - Any changed or output integrity mismatch -> rebuild intersection, run all
+    safety checks, then write updated dist/ files and state/upstream-sha256.json.
 - On download or validation failure, preserve existing dist/ and fingerprints.
 """
 
@@ -23,8 +21,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import gzip
-import socket
 import hashlib
 import io
 import ipaddress
@@ -58,20 +54,7 @@ MAX_CSV_BYTES = 120 * 1024 * 1024
 MAX_TEXT_BYTES = 10 * 1024 * 1024
 TARGET_CSV_PATTERN = re.compile(r"^ip-to-country(?:-\d{8})?\.csv$", re.IGNORECASE)
 
-DBIP_PAGE = "https://db-ip.com/db/download/ip-to-country-lite"
-SAPICS = "https://github.com/sapics/ip-location-db/releases/download/latest/"
-REGION = "https://raw.githubusercontent.com/lionsoul2014/ip2region/master/data/"
-DBIP_KEY = "dbip-country-lite.csv"
-FILTER_URLS = {
-    **{f"{db}-ipv{v}.csv": f"{SAPICS}{db}-ipv{v}.csv"
-       for db in ("geolite2-country", "server-country") for v in (4, 6)},
-    **{f"ip2region-v{v}.txt": f"{REGION}ipv{v}_source.txt" for v in (4, 6)},
-}
-FILTER_KEYS = (DBIP_KEY, *FILTER_URLS)
-MAX_RANGE_BYTES = 160 * 1024 * 1024
-
 FINGERPRINT_KEYS = (
-    *FILTER_KEYS,
     "ip-to-country.csv",
     "china.txt",
     "china6.txt",
@@ -712,6 +695,7 @@ def load_baseline(
 
 
 def verify_dist(dist_dir: Path, state_file: Path | None = None) -> None:
+    check_no_unexpected_files(dist_dir)
     manifest = resolve_state_file(dist_dir, state_file)
     if manifest is not None:
         verify_output_hashes(dist_dir, manifest)
@@ -734,7 +718,6 @@ def verify_dist(dist_dir: Path, state_file: Path | None = None) -> None:
 
     validate_outputs(v4, v6)
     expected = render_outputs(v4, v6)
-    check_no_unexpected_files(dist_dir)
     for name, content in expected.items():
         path = dist_dir / name
         if not path.exists():
@@ -811,8 +794,6 @@ def format_summary(
             f"| {iplocate_label} | {'updated' if 'ip-to-country.csv' in changed_set else 'unchanged'} | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | `{fingerprints['ip-to-country.csv']}` |",
             f"| `china.txt` | {'updated' if 'china.txt' in changed_set else 'unchanged'} | {upstream_counts['op_v4']:,} | `{fingerprints['china.txt']}` |",
             f"| `china6.txt` | {'updated' if 'china6.txt' in changed_set else 'unchanged'} | {upstream_counts['op_v6']:,} | `{fingerprints['china6.txt']}` |",
-            *[f"| `{key}` | {'updated' if key in changed_set else 'unchanged'} | - | `{fingerprints[key]}` |"
-              for key in FILTER_KEYS],
             f"| `scripts/build.py` | {'updated' if 'scripts/build.py' in changed_set else 'unchanged'} | - | `{fingerprints['scripts/build.py']}` |",
             "",
         ]
@@ -826,62 +807,6 @@ def emit_summary(summary: str) -> None:
     if summary_path:
         with Path(summary_path).open("a", encoding="utf-8") as fh:
             fh.write(summary + "\n")
-
-
-def download_filters():
-    # Discover the published edition, including at month boundaries.
-    page, _ = fetch_bytes(DBIP_PAGE, 2 * 1024 * 1024)
-    links = re.findall(rb"https://download\.db-ip\.com/free/dbip-country-lite-\d{4}-\d{2}\.csv\.gz", page)
-    if not links:
-        raise ValueError("DB-IP Country Lite CSV download missing")
-    compressed, _ = fetch_bytes(max(links).decode("ascii"), MAX_ZIP_BYTES)
-    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-        data = read_limited_stream(stream, MAX_RANGE_BYTES, DBIP_KEY)
-    tables = {DBIP_KEY: data}
-    for name, url in FILTER_URLS.items():
-        print(f"Downloading {name} ...")
-        tables[name], _ = fetch_bytes(url, MAX_RANGE_BYTES)
-    return tables
-
-
-def mainland_ranges(name: str, data: bytes):
-    """Read inclusive ranges. Gaps, unknown codes and non-mainland regions never match."""
-    region = name.startswith("ip2region-")
-    families = (4, 6) if name == DBIP_KEY else (int(name[-5]),)
-    allowed = {v: [] for v in families}
-    previous = {v: -1 for v in families}
-    with io.TextIOWrapper(io.BytesIO(data), encoding="utf-8-sig", newline="") as stream:
-        reader = csv.reader(stream, delimiter="|" if region else ",", strict=True,
-                            quoting=csv.QUOTE_NONE if region else csv.QUOTE_MINIMAL)
-        for row in reader:
-            if len(row) != (7 if region else 3):
-                raise ValueError(f"{name}:{reader.line_num} invalid columns")
-            start, end = row[:2]
-            v = 6 if ":" in start else 4
-            family = socket.AF_INET6 if v == 6 else socket.AF_INET
-            lo = int.from_bytes(socket.inet_pton(family, start), "big")
-            hi = int.from_bytes(socket.inet_pton(family, end), "big")
-            if v not in allowed or lo <= previous[v] or hi < lo:
-                raise ValueError(f"{name}:{reader.line_num} invalid or overlapping range")
-            previous[v] = hi
-            if row[-1] != "CN":
-                continue
-            if region and any(tag in row[3].casefold() for tag in
-                              ("香港", "澳门", "澳門", "台湾", "台灣", "臺灣",
-                               "hong kong", "macau", "macao", "taiwan")):
-                continue
-            allowed[v].append((lo, hi))
-    if not all(allowed.values()):
-        raise ValueError(f"{name}: missing mainland ranges")
-    return allowed
-
-
-def strict_intersection(v4, v6, tables):
-    current = {4: nets_to_intervals(v4), 6: nets_to_intervals(v6)}
-    for name in FILTER_KEYS:
-        for v, ranges in mainland_ranges(name, tables[name]).items():
-            current[v] = intersect_intervals(current[v], ranges)
-    return intervals_to_nets(current[4], 4), intervals_to_nets(current[6], 6)
 
 
 def main() -> None:
@@ -942,9 +867,7 @@ def main() -> None:
     op_v4_bytes, op_v4_sha = fetch_bytes(OPERATOR_V4_URL, MAX_TEXT_BYTES)
     op_v6_bytes, op_v6_sha = fetch_bytes(OPERATOR_V6_URL, MAX_TEXT_BYTES)
 
-    tables = download_filters()
     current_fingerprints = {
-        **{name: hashlib.sha256(data).hexdigest() for name, data in tables.items()},
         "ip-to-country.csv": csv_sha,
         "china.txt": op_v4_sha,
         "china6.txt": op_v6_sha,
@@ -960,7 +883,6 @@ def main() -> None:
     op_v6 = parse_cidr_lines(op_v6_bytes.decode("utf-8"), 6)
 
     inter_v4, inter_v6 = compute_intersection(iplocate_v4, iplocate_v6, op_v4, op_v6)
-    inter_v4, inter_v6 = strict_intersection(inter_v4, inter_v6, tables)
     stats = validate_outputs(
         inter_v4,
         inter_v6,
