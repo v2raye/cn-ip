@@ -123,10 +123,11 @@ class BuildTests(unittest.TestCase):
             b"1.2.4.0/24,AS,CN,China\n"
             b"240e::/20,AS,CN,China\n"
         )
-        valid_zip = make_zip({"ip-to-country.csv": valid_csv})
-        v4, v6 = b.parse_iplocate_zip(valid_zip, max_csv_bytes=1024)
-        self.assertEqual([str(n) for n in v4], ["1.2.4.0/24"])
-        self.assertEqual([str(n) for n in v6], ["240e::/20"])
+        for name in ("ip-to-country.csv", "ip-to-country-20261225.csv"):
+            valid_zip = make_zip({name: valid_csv})
+            v4, v6 = b.parse_iplocate_zip(valid_zip, max_csv_bytes=1024)
+            self.assertEqual([str(n) for n in v4], ["1.2.4.0/24"])
+            self.assertEqual([str(n) for n in v6], ["240e::/20"])
 
         # Enforces decompressed size ceiling
         with self.assertRaises(ValueError):

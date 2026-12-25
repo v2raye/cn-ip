@@ -22,6 +22,7 @@ import hashlib
 import io
 import ipaddress
 import os
+import re
 import time
 import urllib.error
 import urllib.request
@@ -46,7 +47,7 @@ CHUNK_SIZE = 65_536
 MAX_ZIP_BYTES = 50 * 1024 * 1024
 MAX_CSV_BYTES = 120 * 1024 * 1024
 MAX_TEXT_BYTES = 10 * 1024 * 1024
-TARGET_CSV_NAME = "ip-to-country.csv"
+TARGET_CSV_PATTERN = re.compile(r"^ip-to-country(?:-\d{8})?\.csv$", re.IGNORECASE)
 
 # RFC 6890 / IANA IPv4 Special-Purpose Address Registry (non-globally-reachable)
 RESERVED_V4 = (
@@ -335,7 +336,7 @@ def parse_iplocate_cn_csv(
 def parse_iplocate_zip(
     zip_bytes: bytes,
     max_csv_bytes: int = MAX_CSV_BYTES,
-    expected_filename: str = TARGET_CSV_NAME,
+    expected_pattern: re.Pattern[str] = TARGET_CSV_PATTERN,
 ) -> tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]]:
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
@@ -353,9 +354,10 @@ def parse_iplocate_zip(
                 f"Expected exactly 1 CSV in ZIP, found {[i.filename for i in csv_infos]}"
             )
         target = csv_infos[0]
-        if Path(target.filename).name.lower() != expected_filename.lower():
+        target_name = Path(target.filename).name
+        if not expected_pattern.fullmatch(target_name):
             raise ValueError(
-                f"Unexpected CSV filename in ZIP: {target.filename} (expected {expected_filename})"
+                f"Unexpected CSV filename in ZIP: {target.filename} (expected {expected_pattern.pattern})"
             )
         if target.file_size > max_csv_bytes:
             raise ValueError(
