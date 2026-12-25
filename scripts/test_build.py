@@ -4,6 +4,7 @@ import random
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -101,9 +102,11 @@ class BuildTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             b.parse_iplocate_cn_csv("bad_col,other\n1.2.4.0/24,CN\n")
         with self.assertRaises(ValueError):
-            b.parse_iplocate_cn_csv("network,continent_code,country_code,country_name\n1.1.1.0/24,OC,AU,Australia\n")
+            b.parse_iplocate_cn_csv(
+                "network,continent_code,country_code,country_name\n1.1.1.0/24,OC,AU,Australia\n"
+            )
 
-    def test_zip_validation_and_size_limits(self):
+    def test_zip_validation_date_extraction_and_size_limits(self):
         with self.assertRaises(ValueError):
             b.parse_iplocate_zip(b"not a zip")
 
@@ -123,15 +126,22 @@ class BuildTests(unittest.TestCase):
             b"1.2.4.0/24,AS,CN,China\n"
             b"240e::/20,AS,CN,China\n"
         )
-        for name in ("ip-to-country.csv", "ip-to-country-20261225.csv"):
-            valid_zip = make_zip({name: valid_csv})
-            v4, v6 = b.parse_iplocate_zip(valid_zip, max_csv_bytes=1024)
-            self.assertEqual([str(n) for n in v4], ["1.2.4.0/24"])
-            self.assertEqual([str(n) for n in v6], ["240e::/20"])
+        v4, v6, name, dt = b.parse_iplocate_zip(
+            make_zip({"ip-to-country.csv": valid_csv}), max_csv_bytes=1024
+        )
+        self.assertEqual([str(n) for n in v4], ["1.2.4.0/24"])
+        self.assertEqual([str(n) for n in v6], ["240e::/20"])
+        self.assertEqual(name, "ip-to-country.csv")
+        self.assertIsNone(dt)
+
+        dated_zip = make_zip({"ip-to-country-20261225.csv": valid_csv})
+        v4, v6, name, dt = b.parse_iplocate_zip(dated_zip, max_csv_bytes=1024)
+        self.assertEqual(name, "ip-to-country-20261225.csv")
+        self.assertEqual(dt, datetime(2026, 12, 25, tzinfo=timezone.utc))
 
         # Enforces decompressed size ceiling
         with self.assertRaises(ValueError):
-            b.parse_iplocate_zip(valid_zip, max_csv_bytes=20)
+            b.parse_iplocate_zip(dated_zip, max_csv_bytes=20)
 
     def test_download_size_limit_and_lfs_rejection(self):
         with self.assertRaises(ValueError):
@@ -139,8 +149,10 @@ class BuildTests(unittest.TestCase):
 
         class FakeResp(io.BytesIO):
             headers = {"Content-Length": "132"}
+
             def __enter__(self):
                 return self
+
             def __exit__(self, *args):
                 return False
 
@@ -149,39 +161,61 @@ class BuildTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Git LFS pointer"):
                 b.fetch_bytes("https://example.invalid/file.zip", max_bytes=1024, retries=1)
 
-    def test_dynamic_thresholds_and_override(self):
-        # Construct realistic synthetic baseline passing all static floors
-        base_v4 = [ipaddress.IPv4Network(f"{11 + i // 256}.{i % 256}.0.0/16") for i in range(2300)]
-        # 2300 * 65536 = 150,732,800 IPs; use 2500 for headroom
+    def test_dynamic_thresholds_churn_and_override(self):
+        # 2500 /16s (~163.8M IPs) and 600 /32 IPv6s
         base_v4 = [ipaddress.IPv4Network(f"{11 + i // 256}.{i % 256}.0.0/16") for i in range(2500)]
         base_v6 = [ipaddress.IPv6Network(f"2408:{i:x}::/32") for i in range(600)]
 
-        # Small normal change (2% IPv4 IP change) passes
+        # Small normal change (-2% IPv4 IP, 2% churn) passes
         small_v4 = base_v4[:-50]
         stats = b.validate_outputs(small_v4, base_v6, baseline=(base_v4, base_v6))
         self.assertAlmostEqual(stats["v4_ips_delta"], -0.02, places=4)
+        self.assertAlmostEqual(stats["v4_churn"], 0.02, places=4)
+
+        # Zero net delta, but 8% symmetric churn (100 removed + 100 different added) -> BLOCKED!
+        swapped_v4 = base_v4[100:] + [
+            ipaddress.IPv4Network(f"{40 + i // 256}.{i % 256}.0.0/16") for i in range(100)
+        ]
+        with self.assertRaisesRegex(ValueError, "IPv4 address churn"):
+            b.validate_outputs(swapped_v4, base_v6, baseline=(base_v4, base_v6))
+
+        # Zero net IPv6 delta, but 20% symmetric churn (60 removed + 60 different added) -> BLOCKED!
+        swapped_v6 = base_v6[60:] + [
+            ipaddress.IPv6Network(f"240e:{i:x}::/32") for i in range(60)
+        ]
+        with self.assertRaisesRegex(ValueError, "IPv6 address churn"):
+            b.validate_outputs(base_v4, swapped_v6, baseline=(base_v4, base_v6))
 
         # >5% IPv4 address drop blocked
         drop_v4 = base_v4[:-200]  # -8%
         with self.assertRaisesRegex(ValueError, "IPv4 address count"):
             b.validate_outputs(drop_v4, base_v6, baseline=(base_v4, base_v6))
 
-        # >5% IPv4 address spike blocked
-        spike_v4 = base_v4 + [ipaddress.IPv4Network(f"{30 + i // 256}.{i % 256}.0.0/16") for i in range(200)]
-        with self.assertRaisesRegex(ValueError, "IPv4 address count"):
-            b.validate_outputs(spike_v4, base_v6, baseline=(base_v4, base_v6))
-
-        # >15% IPv6 coverage drop blocked even when CIDR count >= 500
-        # Replace first 100 /32s with 100 /48s -> same 600 CIDR count, -16.7% address coverage!
+        # >15% IPv6 coverage drop blocked even with identical CIDR count
         drop_v6_cov = [ipaddress.IPv6Network(f"2408:{i:x}::/48") for i in range(100)] + base_v6[100:]
         with self.assertRaisesRegex(ValueError, "IPv6 address coverage"):
             b.validate_outputs(base_v4, drop_v6_cov, baseline=(base_v4, base_v6))
 
-        # Override allows approved large change
+        # Override allows approved large change / churn
         override_stats = b.validate_outputs(
-            drop_v4, drop_v6_cov, baseline=(base_v4, base_v6), allow_large_change=True
+            swapped_v4, swapped_v6, baseline=(base_v4, base_v6), allow_large_change=True
         )
-        self.assertLess(override_stats["v4_ips_delta"], -0.05)
+        self.assertAlmostEqual(override_stats["v4_churn"], 0.08, places=4)
+        self.assertAlmostEqual(override_stats["v6_churn"], 0.20, places=4)
+
+    def test_require_baseline_and_freshness_warnings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_dir = Path(tmp)
+            self.assertIsNone(b.load_baseline(empty_dir, require_baseline=False))
+            with self.assertRaisesRegex(ValueError, "Required baseline file missing"):
+                b.load_baseline(empty_dir, require_baseline=True)
+
+        now = datetime(2026, 12, 25, 12, 0, tzinfo=timezone.utc)
+        fresh = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)  # 36h old
+        stale = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)  # 132h old
+        warnings = b.check_freshness({"fresh": fresh, "stale": stale, "unknown": None}, now=now)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("stale", warnings[0])
 
     def test_write_and_verify_dist(self):
         v4 = [ipaddress.IPv4Network("1.2.4.0/24")]
@@ -206,7 +240,7 @@ class BuildTests(unittest.TestCase):
             self.assertIn("IP-CIDR,1.2.4.0/24,no-resolve\n", no_res)
             self.assertIn("IP-CIDR6,240e::/20,no-resolve\n", no_res)
 
-            loaded_v4, loaded_v6 = b.load_baseline(out)
+            loaded_v4, loaded_v6 = b.load_baseline(out, require_baseline=True)
             self.assertEqual(loaded_v4, v4)
             self.assertEqual(loaded_v6, v6)
 
