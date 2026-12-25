@@ -1,0 +1,66 @@
+name: Update Mainland China IP Lists
+
+on:
+  schedule:
+    - cron: '30 21 * * *' # 05:30 Asia/Shanghai daily
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/update.yml'
+  pull_request:
+    paths:
+      - 'scripts/**'
+      - '.github/workflows/update.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-cn-ip-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python3 -m unittest discover -s scripts
+      - run: python3 scripts/build.py
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run tests and build intersection lists
+        run: |
+          python3 -m unittest discover -s scripts
+          python3 scripts/build.py
+      - name: Commit and push if changed
+        run: |
+          git add dist/
+          if git diff --cached --quiet; then
+            echo "No IP changes detected."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: update mainland China IPv4 & IPv6 lists"
+          git push origin HEAD:main

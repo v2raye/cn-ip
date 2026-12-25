@@ -1,0 +1,15 @@
+Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)
+
+The generated IP address lists in `dist/` are derived in part from the free
+IP-to-Country database by IPLocate.io (https://www.iplocate.io), licensed under
+the Creative Commons Attribution-ShareAlike 4.0 International License:
+
+  https://creativecommons.org/licenses/by-sa/4.0/legalcode
+
+Attribution:
+- IP address data powered by IPLocate.io (https://www.iplocate.io)
+  Source: https://github.com/iplocate/ip-address-databases (CC BY-SA 4.0)
+- Mainland China operator BGP IP lists from gaoyifan/china-operator-ip
+  Source: https://github.com/gaoyifan/china-operator-ip (MIT License)
+
+The build scripts in `scripts/` are licensed under the MIT License.
