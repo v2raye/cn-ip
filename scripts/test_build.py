@@ -214,8 +214,15 @@ class BuildTests(unittest.TestCase):
         fresh = datetime(2026, 12, 24, 0, 0, tzinfo=timezone.utc)  # 36h old
         stale = datetime(2026, 12, 20, 0, 0, tzinfo=timezone.utc)  # 132h old
         warnings = b.check_freshness({"fresh": fresh, "stale": stale, "unknown": None}, now=now)
-        self.assertEqual(len(warnings), 1)
-        self.assertIn("stale", warnings[0])
+        self.assertEqual(len(warnings), 2)
+        self.assertTrue(any("stale" in w and "appears stale" in w for w in warnings))
+        self.assertTrue(any("unknown: freshness cannot be verified" in w for w in warnings))
+
+        ts = b.parse_github_commit_timestamp(
+            b'{"commit": {"committer": {"date": "2026-12-25T02:15:00Z"}}}'
+        )
+        self.assertEqual(ts, datetime(2026, 12, 25, 2, 15, tzinfo=timezone.utc))
+        self.assertIsNone(b.parse_github_commit_timestamp(b"{}"))
 
     def test_write_and_verify_dist(self):
         v4 = [ipaddress.IPv4Network("1.2.4.0/24")]

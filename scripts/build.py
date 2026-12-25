@@ -23,6 +23,7 @@ import email.utils
 import hashlib
 import io
 import ipaddress
+import json
 import os
 import re
 import time
@@ -45,6 +46,10 @@ OPERATOR_V4_URL = (
 OPERATOR_V6_URL = (
     "https://raw.githubusercontent.com/gaoyifan/china-operator-ip/ip-lists/china6.txt"
 )
+OPERATOR_COMMIT_API_URL = (
+    "https://api.github.com/repos/gaoyifan/china-operator-ip/commits/ip-lists"
+)
+MAX_API_BYTES = 1 * 1024 * 1024
 
 CHUNK_SIZE = 65_536
 MAX_ZIP_BYTES = 50 * 1024 * 1024
@@ -418,6 +423,41 @@ def parse_iplocate_zip(
             return v4, v6, target_name, csv_date
 
 
+def parse_github_commit_timestamp(payload: bytes) -> datetime | None:
+    try:
+        data = json.loads(payload.decode("utf-8"))
+        commit = data.get("commit", {})
+        raw = (
+            (commit.get("committer") or {}).get("date")
+            or (commit.get("author") or {}).get("date")
+        )
+        if not raw:
+            return None
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (UnicodeDecodeError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def fetch_github_branch_timestamp(api_url: str, timeout: int = 20) -> datetime | None:
+    headers = {
+        "User-Agent": "v2raye-cn-ip/1.0",
+        "Accept": "application/vnd.github+json",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(api_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = read_limited_stream(resp, MAX_API_BYTES, api_url)
+        return parse_github_commit_timestamp(data)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
 def check_freshness(
     source_timestamps: dict[str, datetime | None],
     now: datetime | None = None,
@@ -428,6 +468,7 @@ def check_freshness(
     warnings: list[str] = []
     for label, ts in source_timestamps.items():
         if ts is None:
+            warnings.append(f"{label}: freshness cannot be verified")
             continue
         age = current - ts
         if age > limit:
@@ -654,6 +695,7 @@ def format_summary(
     digests: dict[str, str],
     upstream_counts: dict[str, int],
     csv_name: str = "",
+    source_timestamps: dict[str, datetime | None] | None = None,
     freshness_warnings: list[str] | None = None,
 ) -> str:
     def fmt_row(label: str, cur_key: str, old_key: str, delta_key: str) -> str:
@@ -663,6 +705,9 @@ def format_summary(
             delta = float(stats[delta_key])
             return f"| {label} | {old:,} | {cur:,} | {delta:+.2%} |"
         return f"| {label} | - | {cur:,} | initial |"
+
+    def fmt_ts(ts: datetime | None) -> str:
+        return ts.strftime("%Y-%m-%d %H:%M UTC") if ts is not None else "unknown"
 
     lines = [
         "## Mainland China IP Intersection Summary",
@@ -687,17 +732,18 @@ def format_summary(
             ]
         )
 
+    ts_map = source_timestamps or {}
     iplocate_label = f"IPLocate CN (`{csv_name}`)" if csv_name else "IPLocate CN"
     lines.extend(
         [
             "",
             "### Upstream Sources",
             "",
-            "| Source | Count | SHA-256 |",
-            "| --- | --- | --- |",
-            f"| {iplocate_label} | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | `{digests['iplocate']}` |",
-            f"| china-operator-ip (IPv4) | {upstream_counts['op_v4']:,} | `{digests['op_v4']}` |",
-            f"| china-operator-ip (IPv6) | {upstream_counts['op_v6']:,} | `{digests['op_v6']}` |",
+            "| Source | Count | Updated | SHA-256 |",
+            "| --- | --- | --- | --- |",
+            f"| {iplocate_label} | v4={upstream_counts['iplocate_v4']:,}, v6={upstream_counts['iplocate_v6']:,} | {fmt_ts(ts_map.get('iplocate'))} | `{digests['iplocate']}` |",
+            f"| china-operator-ip (IPv4) | {upstream_counts['op_v4']:,} | {fmt_ts(ts_map.get('operator'))} | `{digests['op_v4']}` |",
+            f"| china-operator-ip (IPv6) | {upstream_counts['op_v6']:,} | {fmt_ts(ts_map.get('operator'))} | `{digests['op_v6']}` |",
             "",
         ]
     )
@@ -758,11 +804,14 @@ def main() -> None:
     op_v4 = parse_cidr_lines(op_v4_bytes.decode("utf-8"), 4)
     op_v6 = parse_cidr_lines(op_v6_bytes.decode("utf-8"), 6)
 
+    op_commit_ts = fetch_github_branch_timestamp(OPERATOR_COMMIT_API_URL)
+    iplocate_ts = csv_date or iplocate_http_ts
+    operator_ts = op_commit_ts or op_v4_ts or op_v6_ts
+
     freshness_warnings = check_freshness(
         {
-            f"IPLocate ({csv_name})": csv_date or iplocate_http_ts,
-            "china-operator-ip (china.txt)": op_v4_ts,
-            "china-operator-ip (china6.txt)": op_v6_ts,
+            f"IPLocate ({csv_name})": iplocate_ts,
+            "china-operator-ip (ip-lists)": operator_ts,
         }
     )
     for warn in freshness_warnings:
@@ -787,6 +836,7 @@ def main() -> None:
             "op_v6": len(op_v6),
         },
         csv_name=csv_name,
+        source_timestamps={"iplocate": iplocate_ts, "operator": operator_ts},
         freshness_warnings=freshness_warnings,
     )
     print(summary)
