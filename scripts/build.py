@@ -61,6 +61,16 @@ FINGERPRINT_KEYS = (
     "scripts/build.py",
 )
 
+EXPECTED_OUTPUT_FILES = (
+    "cn-ip.txt",
+    "surge-cn-ip.list",
+    "surge-cn-ip-no-resolve.list",
+)
+
+
+class UnexpectedFilesError(ValueError):
+    """Raised when an output directory contains unexpected extra entries."""
+
 # RFC 6890 / IANA IPv4 Special-Purpose Address Registry (non-globally-reachable)
 RESERVED_V4 = (
     "0.0.0.0/8",
@@ -311,7 +321,7 @@ def parse_cidr_lines(
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        net = ipaddress.ip_network(line, strict=False)
+        net = ipaddress.ip_network(line, strict=True)
         if net.version != version:
             raise ValueError(f"Expected IPv{version} CIDR, got {line}")
         nets.append(net)
@@ -329,7 +339,7 @@ def parse_mixed_cidr_lines(
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
-        net = ipaddress.ip_network(line, strict=False)
+        net = ipaddress.ip_network(line, strict=True)
         if net.version == 4:
             v4.append(net)
         else:
@@ -359,7 +369,7 @@ def parse_iplocate_cn_csv_stream(
         raw_net = (row.get("network") or "").strip()
         if not raw_net:
             continue
-        net = ipaddress.ip_network(raw_net, strict=False)
+        net = ipaddress.ip_network(raw_net, strict=True)
         if net.version == 4:
             v4.append(net)
         else:
@@ -449,13 +459,27 @@ def compute_script_sha256(script_path: Path | None = None) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_no_unexpected_files(out_dir: Path) -> None:
+    if not out_dir.exists():
+        return
+    extra = sorted(p.name for p in out_dir.iterdir() if p.name not in EXPECTED_OUTPUT_FILES)
+    if extra:
+        raise UnexpectedFilesError(
+            f"Unexpected extra entries in {out_dir}: {extra}. "
+            "Please review and remove them manually."
+        )
+
+
 def should_skip_rebuild(
     changed_keys: list[str], out_dir: Path, force: bool
 ) -> bool:
+    check_no_unexpected_files(out_dir)
     if changed_keys or force:
         return False
     try:
         verify_dist(out_dir)
+    except UnexpectedFilesError:
+        raise
     except (ValueError, OSError) as err:
         print(f"Existing outputs incomplete or invalid ({err}); rebuilding ...")
         return False
@@ -667,13 +691,11 @@ def verify_dist(dist_dir: Path) -> None:
 
     validate_outputs(v4, v6)
     expected = render_outputs(v4, v6)
-    actual_files = {p.name for p in dist_dir.iterdir() if p.is_file()}
-    if actual_files != set(expected):
-        raise ValueError(
-            f"Unexpected files in {dist_dir}: expected {sorted(expected)}, got {sorted(actual_files)}"
-        )
+    check_no_unexpected_files(dist_dir)
     for name, content in expected.items():
         path = dist_dir / name
+        if not path.exists():
+            raise ValueError(f"Missing output file: {path}")
         if path.read_text(encoding="utf-8") != content:
             raise ValueError(f"Inconsistent serialization in {path}")
     print(
@@ -805,6 +827,7 @@ def main() -> None:
         verify_dist(args.out)
         return
 
+    check_no_unexpected_files(args.out)
     baseline_dir = args.baseline if args.baseline is not None else args.out
     baseline = load_baseline(baseline_dir, require_baseline=args.require_baseline)
     state_file = resolve_state_file(args.out, args.state)

@@ -100,6 +100,15 @@ class BuildTests(unittest.TestCase):
             b.parse_cidr_lines("# only comment\n\n", 4)
         with self.assertRaises(ValueError):
             b.parse_cidr_lines("240e::/20\n", 4)
+        # Strict CIDR mode rejects host bits set
+        with self.assertRaises(ValueError):
+            b.parse_cidr_lines("1.2.3.4/24\n", 4)
+        with self.assertRaises(ValueError):
+            b.parse_mixed_cidr_lines("1.2.4.0/24\n240e::1/20\n")
+        with self.assertRaises(ValueError):
+            b.parse_iplocate_cn_csv(
+                "network,continent_code,country_code,country_name\n1.2.3.4/24,AS,CN,China\n"
+            )
         with self.assertRaises(ValueError):
             b.parse_iplocate_cn_csv("bad_col,other\n1.2.4.0/24,CN\n")
         with self.assertRaises(ValueError):
@@ -251,6 +260,14 @@ class BuildTests(unittest.TestCase):
 
                 (out / "surge-cn-ip.list").unlink()
                 self.assertFalse(b.should_skip_rebuild([], out, force=False))
+
+                # Extra unknown file must fail explicitly and never be auto-deleted
+                (out / "surge-cn-ip.list").write_bytes((b.DIST / "surge-cn-ip.list").read_bytes())
+                extra = out / "extra.txt"
+                extra.write_text("stray file\n", encoding="utf-8")
+                with self.assertRaisesRegex(b.UnexpectedFilesError, "extra.txt"):
+                    b.should_skip_rebuild([], out, force=False)
+                self.assertTrue(extra.exists())
 
     def test_require_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
