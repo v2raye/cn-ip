@@ -243,7 +243,7 @@ class BuildTests(unittest.TestCase):
             changed = b.fingerprints_changed(fp, {**fp, key: "new"})
             self.assertEqual(changed, [key])
             self.assertFalse(b.should_skip_rebuild(changed, b.DIST, False))
-        self.assertTrue(b.should_skip_rebuild(b.fingerprints_changed(fp, fp), b.DIST, False))
+        self.assertEqual(b.fingerprints_changed(fp, fp), [])
 
     def test_fingerprint_state_and_change_detection(self):
         fp1 = {
@@ -265,7 +265,7 @@ class BuildTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             state_path = Path(tmp) / "state" / "upstream-sha256.json"
             self.assertIsNone(b.load_fingerprints(state_path))
-            b.write_fingerprints(state_path, fp1)
+            b.write_fingerprints(state_path, fp1, {})
             self.assertEqual(b.load_fingerprints(state_path), fp1)
 
             # Custom --out without explicit --state isolates repo state/
@@ -281,24 +281,48 @@ class BuildTests(unittest.TestCase):
             # Empty output dir must NOT skip rebuild even when fingerprints match
             self.assertFalse(b.should_skip_rebuild([], out, force=False))
 
-            # Copy committed dist/ and verify complete dir skips, missing Surge file rebuilds
-            if (b.DIST / "cn-ip.txt").exists():
-                for f in b.DIST.iterdir():
-                    (out / f.name).write_bytes(f.read_bytes())
-                self.assertTrue(b.should_skip_rebuild([], out, force=False))
-                self.assertFalse(b.should_skip_rebuild([], out, force=True))
-                self.assertFalse(b.should_skip_rebuild(["scripts/build.py"], out, force=False))
-
+            state = Path(tmp) / "state.json"
+            v4 = [ipaddress.ip_network("1.2.4.0/24")]
+            v6 = [ipaddress.ip_network("240e::/20")]
+            hashes = b.write_outputs(out, v4, v6)
+            b.write_fingerprints(state, dict.fromkeys(b.FINGERPRINT_KEYS, "test"), hashes)
+            with patch.object(b, "validate_outputs"):
+                self.assertTrue(b.should_skip_rebuild([], out, False, state))
+                self.assertFalse(b.should_skip_rebuild([], out, True, state))
+                for name in b.EXPECTED_OUTPUT_FILES:
+                    path = out / name
+                    data = path.read_bytes()
+                    path.write_bytes(data.replace(b"\n", b"\r\n"))
+                    with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                        b.verify_dist(out, state)
+                    path.write_bytes(data)
+                # All three formats agree with each other but not the approved build.
+                b.write_outputs(out, v4 + [ipaddress.ip_network("9.9.9.9/32")], v6)
+                self.assertFalse(b.should_skip_rebuild([], out, False, state))
+                b.write_outputs(out, v4, v6)
                 (out / "surge-cn-ip.list").unlink()
-                self.assertFalse(b.should_skip_rebuild([], out, force=False))
-
-                # Extra unknown file must fail explicitly and never be auto-deleted
-                (out / "surge-cn-ip.list").write_bytes((b.DIST / "surge-cn-ip.list").read_bytes())
+                self.assertFalse(b.should_skip_rebuild([], out, False, state))
                 extra = out / "extra.txt"
-                extra.write_text("stray file\n", encoding="utf-8")
-                with self.assertRaisesRegex(b.UnexpectedFilesError, "extra.txt"):
-                    b.should_skip_rebuild([], out, force=False)
+                extra.touch()
+                with self.assertRaises(b.UnexpectedFilesError):
+                    b.should_skip_rebuild([], out, False, state)
                 self.assertTrue(extra.exists())
+
+    def test_single_dissent_or_missing_range_is_excluded(self):
+        for v, start in [(4, "1.2.3."), (6, "2400::")]:
+            for name in b.FILTER_KEYS:
+                if name != b.DBIP_KEY and f"v{v}." not in name:
+                    continue
+                def record(prefix, num, code):
+                    sep = "|中国|广东省|0|0|" if name.startswith("ip2region") else ","
+                    delimiter = sep[0]
+                    return f"{prefix}{num}{delimiter}{prefix}{num}{sep}{code}\n"
+                text = record(start, 0, "CN") + record(start, 1, "HK") + record(start, 2, "ZZ")
+                if name == b.DBIP_KEY:
+                    text += record("2400::" if v == 4 else "1.2.3.", 0, "CN")
+                allowed = b.mainland_ranges(name, text.encode())[v]
+                lo = int(ipaddress.ip_address(start + "0"))
+                self.assertEqual(b.intersect_intervals([(lo, lo + 3)], allowed), [(lo, lo)])
 
     def test_require_baseline(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -334,8 +358,6 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(loaded_v4, v4)
             self.assertEqual(loaded_v6, v6)
 
-        if (b.DIST / "cn-ip.txt").exists():
-            b.verify_dist(b.DIST)
 
 
 if __name__ == "__main__":

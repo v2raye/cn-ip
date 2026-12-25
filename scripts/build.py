@@ -457,11 +457,23 @@ def load_fingerprints(state_file: Path | None) -> dict[str, str] | None:
     return {k: str(data[k]) for k in FINGERPRINT_KEYS if k in data}
 
 
-def write_fingerprints(state_file: Path | None, fingerprints: dict[str, str]) -> None:
+def verify_output_hashes(out_dir: Path, state_file: Path) -> None:
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+    saved = state.get("outputs") if isinstance(state, dict) else None
+    if not isinstance(saved, dict) or set(saved) != set(EXPECTED_OUTPUT_FILES):
+        raise ValueError("Missing or incomplete output SHA-256 manifest")
+    for name in EXPECTED_OUTPUT_FILES:
+        if hashlib.sha256((out_dir / name).read_bytes()).hexdigest() != saved[name]:
+            raise ValueError(f"Output SHA-256 mismatch: {name}")
+
+
+def write_fingerprints(state_file: Path | None, fingerprints: dict[str, str],
+                       outputs: dict[str, str]) -> None:
     if state_file is None:
         return
     state_file.parent.mkdir(parents=True, exist_ok=True)
     ordered = {k: fingerprints[k] for k in FINGERPRINT_KEYS}
+    ordered["outputs"] = outputs
     state_file.write_text(json.dumps(ordered, indent=2) + "\n", encoding="utf-8")
 
 
@@ -491,13 +503,13 @@ def check_no_unexpected_files(out_dir: Path) -> None:
 
 
 def should_skip_rebuild(
-    changed_keys: list[str], out_dir: Path, force: bool
+    changed_keys: list[str], out_dir: Path, force: bool, state_file: Path | None = None
 ) -> bool:
     check_no_unexpected_files(out_dir)
     if changed_keys or force:
         return False
     try:
-        verify_dist(out_dir)
+        verify_dist(out_dir, state_file)
     except UnexpectedFilesError:
         raise
     except (ValueError, OSError) as err:
@@ -672,11 +684,19 @@ def write_outputs(
     out_dir: Path,
     v4: list[ipaddress.IPv4Network],
     v6: list[ipaddress.IPv6Network],
-) -> None:
+) -> dict[str, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     rendered = render_outputs(v4, v6)
     for name, content in rendered.items():
-        (out_dir / name).write_text(content, encoding="utf-8")
+        (out_dir / name).write_bytes(content.encode("utf-8"))
+    # Compare disk bytes with the validated render before recording any state.
+    hashes = {}
+    for name, content in rendered.items():
+        data = (out_dir / name).read_bytes()
+        if data != content.encode("utf-8"):
+            raise ValueError(f"Post-write verification failed: {name}")
+        hashes[name] = hashlib.sha256(data).hexdigest()
+    return hashes
 
 
 def load_baseline(
@@ -691,7 +711,10 @@ def load_baseline(
     return parse_mixed_cidr_lines(combined_file.read_text(encoding="utf-8"))
 
 
-def verify_dist(dist_dir: Path) -> None:
+def verify_dist(dist_dir: Path, state_file: Path | None = None) -> None:
+    manifest = resolve_state_file(dist_dir, state_file)
+    if manifest is not None:
+        verify_output_hashes(dist_dir, manifest)
     baseline = load_baseline(dist_dir, require_baseline=True)
     assert baseline is not None
     v4, v6 = baseline
@@ -902,7 +925,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.verify_dist:
-        verify_dist(args.out)
+        verify_dist(args.out, args.state)
         return
 
     check_no_unexpected_files(args.out)
@@ -929,7 +952,7 @@ def main() -> None:
     }
     changed_keys = fingerprints_changed(prev_fingerprints, current_fingerprints)
 
-    if should_skip_rebuild(changed_keys, args.out, args.force):
+    if should_skip_rebuild(changed_keys, args.out, args.force, state_file):
         emit_summary(format_skipped_summary(current_fingerprints))
         return
 
@@ -944,8 +967,8 @@ def main() -> None:
         baseline=baseline,
         allow_large_change=args.allow_large_change,
     )
-    write_outputs(args.out, inter_v4, inter_v6)
-    write_fingerprints(state_file, current_fingerprints)
+    output_hashes = write_outputs(args.out, inter_v4, inter_v6)
+    write_fingerprints(state_file, current_fingerprints, output_hashes)
 
     summary = format_summary(
         stats,
