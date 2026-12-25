@@ -4,10 +4,18 @@
 
 ## 数据源与生成逻辑
 
-本项目每天北京时间 `05:30` 通过 GitHub Actions 自动拉取以下两个每日更新的上游数据源，并计算精确网段交集（`IPLocate CN ∩ china-operator-ip`）：
+每天北京时间 05:30 检查上游。先取 IPLocate CN 和 china-operator-ip 的交集，再按地址区间与以下四库逐一求交集。仅保留四库均标记为中国大陆的部分，排除港澳台、未知及缺失范围，再无损合并 CIDR。数据库一致不保证设备实际物理位置。
 
-1. **[IPLocate.io](https://www.iplocate.io)** — [iplocate/ip-address-databases](https://github.com/iplocate/ip-address-databases)（`ip-to-country.csv.zip`，流式解析并筛选 `country_code == CN`）
-2. **[china-operator-ip](https://github.com/gaoyifan/china-operator-ip)** — `ip-lists` 分支的 `china.txt`（IPv4）与 `china6.txt`（IPv6）
+| 输入 | 文件 |
+| --- | --- |
+| [IPLocate](https://github.com/iplocate/ip-address-databases) | IP-to-Country CSV |
+| [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) | china.txt、china6.txt |
+| [DB-IP Country Lite](https://db-ip.com/db/download/ip-to-country-lite) | 最新发布的双栈 CSV |
+| [MaxMind GeoLite2 Country](https://www.maxmind.com/) | 经 sapics 转换的 IPv4、IPv6 CSV |
+| [sapics server-country](https://github.com/sapics/ip-location-db) | IPv4、IPv6 CSV |
+| [ip2region](https://github.com/lionsoul2014/ip2region) | ipv4_source.txt、ipv6_source.txt，额外排除港澳台省级标记 |
+
+每次下载并核对 10 个数据文件及 `scripts/build.py` 的 SHA-256。压缩文件按解压后的内容计算。任一变化即重新计算，若交集未变则仅更新指纹。全部不变且产物校验通过时跳过重建。手动 `force` 可强制重建。下载、解析或安全检查失败时不发布，不降级为少数库过滤。
 
 ## 订阅链接
 
@@ -40,4 +48,7 @@ python3 scripts/build.py
 
 - IP address data powered by [IPLocate.io](https://www.iplocate.io) ([iplocate/ip-address-databases](https://github.com/iplocate/ip-address-databases)), licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/).
 - Operator BGP IP lists from [gaoyifan/china-operator-ip](https://github.com/gaoyifan/china-operator-ip) (MIT License).
+- IP Geolocation by [DB-IP](https://db-ip.com/) ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
+- This product includes GeoLite Data created by [MaxMind](https://www.maxmind.com/), available under the [GeoLite EULA](https://www.maxmind.com/en/geolite/eula). CSV conversion and server-country (PDDL) by [sapics](https://github.com/sapics/ip-location-db).
+- Additional region filtering uses [ip2region](https://github.com/lionsoul2014/ip2region/blob/master/LICENSE.md).
 - Derived IP lists in `dist/` are distributed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/); build scripts in `scripts/` are under the MIT License.

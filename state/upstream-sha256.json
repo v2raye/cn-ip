@@ -1,6 +1,13 @@
 {
+  "dbip-country-lite.csv": "e6737dffa9fa0b5586ae25ccfebfd8fcc3d81bcc85e842735d414495a1c50fa0",
+  "geolite2-country-ipv4.csv": "2ea67b1b03e9f55c1f3be271b9aed672572f20037d60553f521fce1c09b07985",
+  "geolite2-country-ipv6.csv": "bb53a704eb3f65490d8391c57f6b40d499616cb2016856bf1172ceaa5f8f07a0",
+  "server-country-ipv4.csv": "24bfa9f2094f7c1fa41a921e4f6f71a167e3a645c4ceafdcf807b2f956d1a426",
+  "server-country-ipv6.csv": "5668eff401c1f135b4df0a3a17cb51d3838281b26257d1837be2f5478c126b34",
+  "ip2region-v4.txt": "df63b386666953f91e4564693cb005b07ad82227bb29c2877753f2075081e63a",
+  "ip2region-v6.txt": "50148eba535b7d20a497c2cb84eba794257cdbad0351e9b744c13a5a2136bef3",
   "ip-to-country.csv": "263a550be64910e73ce73b79dba4e34092aab97ceafbf05c4904cb5c81ea7c47",
   "china.txt": "bc3105d448e57f134d628847bb9a6d4a432a008563ac24cad5741473a86aba4e",
   "china6.txt": "cb787f39c295d1438e640431ee9ff03d84cf3ea085d2649a9a3c94edf18488be",
-  "scripts/build.py": "aa9862e176148ecc41f3a8126915b0ce248d230b3e95a093a16d7d778a7ee678"
+  "scripts/build.py": "7aa4fb5079e1a46062e39963d72fed30cd1117c51831a25d62156c34177e5170"
 }

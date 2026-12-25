@@ -215,8 +215,39 @@ class BuildTests(unittest.TestCase):
         self.assertAlmostEqual(override_stats["v4_churn"], 0.08, places=4)
         self.assertAlmostEqual(override_stats["v6_churn"], 0.20, places=4)
 
+    def test_strict_dual_stack_intersection(self):
+        v4 = b.parse_cidr_lines("1.0.0.0/24", 4)
+        v6 = b.parse_cidr_lines("2400::/120", 6)
+        data = {b.DBIP_KEY: b"1.0.0.0,1.0.0.200,CN\n2400::,2400::c8,CN\n"}
+        for name in b.FILTER_URLS:
+            base = "1.0.0." if "4." in name else "2400::"
+            if name.startswith("ip2region"):
+                data[name] = "".join(
+                    f'{base}{j}|{base}{j}|中国|{province}|0|"ISP" Ltd|CN\n'
+                    for j, province in enumerate(("广东省", "香港特别行政区", "澳门特别行政区",
+                                                  "台湾省", "北京市", "上海市"))
+                ).encode()
+            else:
+                data[name] = f"{base}1,{base}4,CN\n".encode()
+        self.assertEqual(b.strict_intersection(v4, v6, data),
+                         ([ipaddress.ip_network("1.0.0.4/32")],
+                          [ipaddress.ip_network("2400::4/128")]))
+        for key in b.FILTER_KEYS:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                b.strict_intersection(v4, v6, {**data, key: b""})
+
+    def test_every_input_triggers_rebuild(self):
+        fp = dict.fromkeys(b.FINGERPRINT_KEYS, "old")
+        self.assertEqual(len(fp), 11)
+        for key in fp:
+            changed = b.fingerprints_changed(fp, {**fp, key: "new"})
+            self.assertEqual(changed, [key])
+            self.assertFalse(b.should_skip_rebuild(changed, b.DIST, False))
+        self.assertTrue(b.should_skip_rebuild(b.fingerprints_changed(fp, fp), b.DIST, False))
+
     def test_fingerprint_state_and_change_detection(self):
         fp1 = {
+            **dict.fromkeys(b.FILTER_KEYS, "abc"),
             "ip-to-country.csv": "aaa",
             "china.txt": "bbb",
             "china6.txt": "ccc",
