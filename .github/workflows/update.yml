@@ -5,11 +5,6 @@ on:
     - cron: '30 21 * * *' # 05:30 Asia/Shanghai daily
   workflow_dispatch:
     inputs:
-      allow_large_change:
-        description: 'Approve IPv4/IPv6 address coverage or churn change exceeding dynamic thresholds'
-        required: false
-        type: boolean
-        default: false
       force:
         description: 'Force rebuild even when all upstream SHA-256 fingerprints are unchanged'
         required: false
@@ -85,7 +80,6 @@ jobs:
           python-version: '3.12'
       - name: Run tests and build intersection lists
         env:
-          ALLOW_LARGE_CHANGE: ${{ inputs.allow_large_change }}
           FORCE_REBUILD: ${{ inputs.force }}
         run: |
           python3 -m unittest discover -s scripts -v

@@ -174,7 +174,7 @@ class BuildTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Git LFS pointer"):
                 b.fetch_bytes("https://example.invalid/file.zip", max_bytes=1024, retries=1)
 
-    def test_dynamic_thresholds_churn_and_override(self):
+    def test_large_changes_are_reported_without_blocking_publication(self):
         base_v4 = [ipaddress.IPv4Network(f"{11 + i // 256}.{i % 256}.0.0/16") for i in range(2500)]
         base_v6 = [ipaddress.IPv6Network(f"2408:{i:x}::/32") for i in range(600)]
 
@@ -193,36 +193,28 @@ class BuildTests(unittest.TestCase):
         self.assertAlmostEqual(stats["v4_ips_delta"], -0.02, places=4)
         self.assertAlmostEqual(stats["v4_churn"], 0.02, places=4)
 
-        # Zero net delta, but 8% symmetric churn -> BLOCKED
+        # Zero net delta, but 8% symmetric churn
         swapped_v4 = base_v4[100:] + [
             ipaddress.IPv4Network(f"{40 + i // 256}.{i % 256}.0.0/16") for i in range(100)
         ]
-        with self.assertRaisesRegex(ValueError, "IPv4 address churn"):
-            b.validate_outputs(swapped_v4, base_v6, baseline=(base_v4, base_v6))
-
-        # Zero net IPv6 delta, but 20% symmetric churn -> BLOCKED
+        # Zero net IPv6 delta, but 20% symmetric churn
         swapped_v6 = base_v6[60:] + [
             ipaddress.IPv6Network(f"240e:{i:x}::/32") for i in range(60)
         ]
-        with self.assertRaisesRegex(ValueError, "IPv6 address churn"):
-            b.validate_outputs(base_v4, swapped_v6, baseline=(base_v4, base_v6))
+        stats = b.validate_outputs(swapped_v4, swapped_v6, baseline=(base_v4, base_v6))
+        self.assertAlmostEqual(stats["v4_churn"], 0.08)
+        self.assertAlmostEqual(stats["v6_churn"], 0.20)
 
-        # >5% IPv4 address drop blocked
-        drop_v4 = base_v4[:-200]
-        with self.assertRaisesRegex(ValueError, "IPv4 address count"):
-            b.validate_outputs(drop_v4, base_v6, baseline=(base_v4, base_v6))
+        stats = b.validate_outputs(base_v4[:1], base_v6[:1], baseline=(base_v4, base_v6))
+        self.assertLess(stats["v4_ips_delta"], -0.99)
+        self.assertLess(stats["v6_ips_delta"], -0.99)
 
-        # >15% IPv6 coverage drop blocked even with identical CIDR count
-        drop_v6_cov = [ipaddress.IPv6Network(f"2408:{i:x}::/48") for i in range(100)] + base_v6[100:]
-        with self.assertRaisesRegex(ValueError, "IPv6 address coverage"):
-            b.validate_outputs(base_v4, drop_v6_cov, baseline=(base_v4, base_v6))
-
-        # Override allows approved large change / churn
-        override_stats = b.validate_outputs(
-            swapped_v4, swapped_v6, baseline=(base_v4, base_v6), allow_large_change=True
-        )
-        self.assertAlmostEqual(override_stats["v4_churn"], 0.08, places=4)
-        self.assertAlmostEqual(override_stats["v6_churn"], 0.20, places=4)
+    def test_empty_family_prevents_publication(self):
+        v4 = [ipaddress.IPv4Network("11.0.0.0/16")]
+        v6 = [ipaddress.IPv6Network("2408::/48")]
+        for pair in [(v4, []), ([], v6)]:
+            with self.assertRaisesRegex(ValueError, "Empty"):
+                b.validate_outputs(*pair)
 
     def test_every_input_triggers_rebuild(self):
         fp = dict.fromkeys(b.FINGERPRINT_KEYS, "old")

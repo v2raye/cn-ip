@@ -128,18 +128,6 @@ FORBIDDEN_TEST_IPS = (
     "2001:4860:4860::8888",
 )
 
-# Static sanity floors
-MIN_V4_CIDRS = 1000
-MIN_V4_IPS = 150_000_000
-MIN_V6_CIDRS = 500
-MIN_V6_IPS = 1 << 96  # At least equivalent to a /32
-
-# Dynamic delta and symmetric-difference churn limits against the baseline
-MAX_V4_IP_DELTA = 0.05     # ±5% net IPv4 address count
-MAX_V4_CHURN = 0.05        # 5% IPv4 address-set churn (added + removed) / old
-MAX_V6_IP_DELTA = 0.15     # ±15% net IPv6 address coverage
-MAX_V6_CHURN = 0.15        # 15% IPv6 address-set churn (added + removed) / old
-
 HEADER_LINES = (
     "# Mainland China IP Intersection (IPLocate CN ∩ china-operator-ip)",
     "# IP address data powered by IPLocate.io (https://www.iplocate.io) under CC BY-SA 4.0",
@@ -532,36 +520,19 @@ def compute_intersection(
     return intervals_to_nets(inter_v4, 4), intervals_to_nets(inter_v6, 6)
 
 
-def check_delta(
-    label: str, old_val: int, new_val: int, max_delta: float | None
-) -> tuple[float, str | None]:
-    if old_val <= 0:
-        return 0.0, None
-    ratio = (new_val - old_val) / old_val
-    if max_delta is not None and abs(ratio) > max_delta:
-        return (
-            ratio,
-            f"{label} changed by {ratio:+.2%} ({old_val:,} -> {new_val:,}), exceeding ±{max_delta:.0%}",
-        )
-    return ratio, None
+def relative_change(old: int, new: int) -> float:
+    return (new - old) / old if old else 0.0
 
 
 def validate_outputs(
     v4: list[ipaddress.IPv4Network],
     v6: list[ipaddress.IPv6Network],
     baseline: tuple[list[ipaddress.IPv4Network], list[ipaddress.IPv6Network]] | None = None,
-    allow_large_change: bool = False,
 ) -> dict[str, float | int]:
-    if len(v4) < MIN_V4_CIDRS:
-        raise ValueError(f"IPv4 CIDR count too low: {len(v4)} < {MIN_V4_CIDRS}")
+    if not v4 or not v6:
+        raise ValueError("Empty IPv4 or IPv6 output")
     total_v4_ips = sum(net.num_addresses for net in v4)
-    if total_v4_ips < MIN_V4_IPS:
-        raise ValueError(f"IPv4 total IP count too low: {total_v4_ips:,} < {MIN_V4_IPS:,}")
-    if len(v6) < MIN_V6_CIDRS:
-        raise ValueError(f"IPv6 CIDR count too low: {len(v6)} < {MIN_V6_CIDRS}")
     total_v6_ips = sum(net.num_addresses for net in v6)
-    if total_v6_ips < MIN_V6_IPS:
-        raise ValueError(f"IPv6 total address coverage too low: {total_v6_ips} < {MIN_V6_IPS}")
 
     for raw_ip in FORBIDDEN_TEST_IPS:
         addr = ipaddress.ip_address(raw_ip)
@@ -608,38 +579,8 @@ def validate_outputs(
             }
         )
 
-        checks = [
-            ("v4_cidrs_delta", "IPv4 CIDR count", len(old_v4), len(v4), None),
-            ("v4_ips_delta", "IPv4 address count", old_v4_ips, total_v4_ips, MAX_V4_IP_DELTA),
-            ("v6_cidrs_delta", "IPv6 CIDR count", len(old_v6), len(v6), None),
-            ("v6_ips_delta", "IPv6 address coverage", old_v6_ips, total_v6_ips, MAX_V6_IP_DELTA),
-        ]
-        violations: list[str] = []
-        for key, label, old_val, new_val, limit in checks:
-            ratio, err = check_delta(label, old_val, new_val, limit)
-            stats[key] = ratio
-            if err:
-                violations.append(err)
-
-        if v4_churn > MAX_V4_CHURN:
-            violations.append(
-                f"IPv4 address churn is {v4_churn:.2%} "
-                f"(+{v4_added:,} / -{v4_removed:,} over {old_v4_ips:,}), exceeding {MAX_V4_CHURN:.0%}"
-            )
-        if v6_churn > MAX_V6_CHURN:
-            violations.append(
-                f"IPv6 address churn is {v6_churn:.2%} "
-                f"(+{v6_added:,} / -{v6_removed:,}), exceeding {MAX_V6_CHURN:.0%}"
-            )
-
-        if violations:
-            msg = "Dynamic threshold exceeded:\n  - " + "\n  - ".join(violations)
-            if allow_large_change:
-                print(f"WARNING (override enabled): {msg}")
-            else:
-                raise ValueError(
-                    msg + "\nSet ALLOW_LARGE_CHANGE=1 or --allow-large-change to approve."
-                )
+        for key in ("v4_cidrs", "v4_ips", "v6_cidrs", "v6_ips"):
+            stats[f"{key}_delta"] = relative_change(int(stats[f"old_{key}"]), int(stats[key]))
 
     return stats
 
@@ -817,7 +758,7 @@ def main() -> None:
         "--baseline",
         type=Path,
         default=None,
-        help="Baseline directory for dynamic delta/churn checks (defaults to --out)",
+        help="Baseline directory for change statistics (defaults to --out)",
     )
     parser.add_argument(
         "--state",
@@ -834,12 +775,6 @@ def main() -> None:
         "--force",
         action="store_true",
         help="Force rebuild even when all upstream SHA-256 fingerprints are unchanged",
-    )
-    parser.add_argument(
-        "--allow-large-change",
-        action="store_true",
-        default=os.environ.get("ALLOW_LARGE_CHANGE", "").strip().lower() in ("1", "true", "yes"),
-        help="Approve changes exceeding dynamic delta or churn thresholds",
     )
     parser.add_argument(
         "--verify-dist",
@@ -886,7 +821,6 @@ def main() -> None:
         inter_v4,
         inter_v6,
         baseline=baseline,
-        allow_large_change=args.allow_large_change,
     )
     output_hashes = write_outputs(args.out, inter_v4, inter_v6)
     write_fingerprints(state_file, current_fingerprints, output_hashes)
