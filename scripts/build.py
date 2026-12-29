@@ -137,8 +137,6 @@ MIN_V6_IPS = 1 << 96  # At least equivalent to a /32
 # Dynamic delta and symmetric-difference churn limits against the baseline
 MAX_V4_IP_DELTA = 0.05     # ±5% net IPv4 address count
 MAX_V4_CHURN = 0.05        # 5% IPv4 address-set churn (added + removed) / old
-MAX_V4_CIDR_DELTA = 0.15   # ±15% IPv4 CIDR count
-MAX_V6_CIDR_DELTA = 0.15   # ±15% IPv6 CIDR count
 MAX_V6_IP_DELTA = 0.15     # ±15% net IPv6 address coverage
 MAX_V6_CHURN = 0.15        # 15% IPv6 address-set churn (added + removed) / old
 
@@ -535,12 +533,12 @@ def compute_intersection(
 
 
 def check_delta(
-    label: str, old_val: int, new_val: int, max_delta: float
+    label: str, old_val: int, new_val: int, max_delta: float | None
 ) -> tuple[float, str | None]:
     if old_val <= 0:
         return 0.0, None
     ratio = (new_val - old_val) / old_val
-    if abs(ratio) > max_delta:
+    if max_delta is not None and abs(ratio) > max_delta:
         return (
             ratio,
             f"{label} changed by {ratio:+.2%} ({old_val:,} -> {new_val:,}), exceeding ±{max_delta:.0%}",
@@ -611,9 +609,9 @@ def validate_outputs(
         )
 
         checks = [
-            ("v4_cidrs_delta", "IPv4 CIDR count", len(old_v4), len(v4), MAX_V4_CIDR_DELTA),
+            ("v4_cidrs_delta", "IPv4 CIDR count", len(old_v4), len(v4), None),
             ("v4_ips_delta", "IPv4 address count", old_v4_ips, total_v4_ips, MAX_V4_IP_DELTA),
-            ("v6_cidrs_delta", "IPv6 CIDR count", len(old_v6), len(v6), MAX_V6_CIDR_DELTA),
+            ("v6_cidrs_delta", "IPv6 CIDR count", len(old_v6), len(v6), None),
             ("v6_ips_delta", "IPv6 address coverage", old_v6_ips, total_v6_ips, MAX_V6_IP_DELTA),
         ]
         violations: list[str] = []

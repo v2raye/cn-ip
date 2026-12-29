@@ -178,6 +178,15 @@ class BuildTests(unittest.TestCase):
         base_v4 = [ipaddress.IPv4Network(f"{11 + i // 256}.{i % 256}.0.0/16") for i in range(2500)]
         base_v6 = [ipaddress.IPv6Network(f"2408:{i:x}::/32") for i in range(600)]
 
+        # Aggregation changes CIDR count without changing coverage.
+        split_v4 = [part for net in base_v4 for part in net.subnets()]
+        split_v6 = [part for net in base_v6 for part in net.subnets()]
+        stats = b.validate_outputs(base_v4, base_v6, baseline=(split_v4, split_v6))
+        self.assertEqual(stats["v4_cidrs_delta"], -0.5)
+        self.assertEqual(stats["v4_churn"], 0)
+        self.assertEqual(stats["v6_cidrs_delta"], -0.5)
+        self.assertEqual(stats["v6_churn"], 0)
+
         # Small normal change (-2% IPv4 IP, 2% churn) passes
         small_v4 = base_v4[:-50]
         stats = b.validate_outputs(small_v4, base_v6, baseline=(base_v4, base_v6))

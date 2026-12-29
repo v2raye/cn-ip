@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       allow_large_change:
-        description: 'Approve IPv4/IPv6 count, coverage, or churn change exceeding dynamic thresholds'
+        description: 'Approve IPv4/IPv6 address coverage or churn change exceeding dynamic thresholds'
         required: false
         type: boolean
         default: false
