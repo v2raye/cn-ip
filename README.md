@@ -1,26 +1,21 @@
 # cn-ip
 
-每日自动构建的中国大陆 **IPv4 & IPv6 交集**规则库（同时输出纯 CIDR `.txt` 与 Surge `.list` 格式）。
+中国大陆 IPv4 和 IPv6 规则库，提供纯 CIDR 和 Surge 两种格式。仅收录 IPLocate 标记为中国大陆（CN）且同时出现在 china-operator-ip 中的地址。
 
-## 数据源与生成逻辑
+[订阅链接](#订阅链接) · [查看更新记录](https://github.com/v2raye/cn-ip/commits/main/dist/) · [查看构建状态](https://github.com/v2raye/cn-ip/actions/workflows/update.yml)
 
-每天北京时间 `05:30` 通过 GitHub Actions 自动拉取以下两个每日更新的上游数据源，并计算精确网段交集（`IPLocate CN ∩ china-operator-ip`）：
+## 自动更新
 
-| 输入 | 文件 | 许可 |
-| --- | --- | --- |
-| [IPLocate.io](https://www.iplocate.io)（[iplocate/ip-address-databases](https://github.com/iplocate/ip-address-databases)） | `ip-to-country.csv.zip`（流式解压，筛选 `country_code == CN`） | CC BY-SA 4.0 |
-| [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) | `ip-lists` 分支的 `china.txt`、`china6.txt` | MIT |
+[GitHub Actions](.github/workflows/update.yml) 计划每天北京时间 **05:30** 检查上游数据。**IPv4 或 IPv6 规则有变化就自动发布，无需人工确认。** 网段数量、地址覆盖量和地址增删比例只用于统计，变化幅度不影响发布。
 
-生成与安全校验流程：
-- **精确双源交集**：仅保留两个数据源同时确认属于中国大陆（CN）的 IPv4 / IPv6 地址区间，兼顾低误伤与国内云厂商/运营商覆盖，再无损合并为最简 CIDR；
-- **地址空间严格过滤**：
-  - IPv4 剔除 RFC 6890 / IANA 全部私网、CGNAT、保留与组播网段；
-  - IPv6 先限定 IANA 全球单播空间 `2000::/3`，再剔除 `2001::/23`、`2001:db8::/32`、`2002::/16`、`3fff::/20` 等特殊用途段；
-  - 所有 CIDR 均启用 `strict=True` 严格解析；
-- **内容指纹与产物校验**：`state/upstream-sha256.json` 记录解压后的 `ip-to-country.csv`、`china.txt`、`china6.txt`、`scripts/build.py` 以及三个输出文件（`outputs`）的 SHA-256。全部未变且产物字节校验通过时跳过重建；任一变化或产物校验不符时重新计算；下载或安全检查失败时保留原规则与原指纹；
-- **基准损坏保护例外**：自动发布（`--require-baseline`）会先读取并严格解析 `dist/cn-ip.txt` 作为变化统计基线，因此当 `dist/cn-ip.txt` 缺失或包含不可解析的 CIDR 时，自动发布会提前中止而不会跳过基线覆盖发布（仅在基线有效且某份 Surge 产物缺失/被篡改时才会自动重建恢复）；
-- **自动发布**：定时检查发现上游内容变化时自动重建。IPv4 和 IPv6 列表有变化就自动发布，无需人工放行。网段数、地址覆盖量和地址增删比例仅用于统计。任一协议族输出为空时保留上一版。
-- **防篡改与隔离**：PR 校验禁止直接手改 `dist/` 与 `state/`；输出目录存在多余文件时明确报错中止；自定义 `--out` 未显式指定 `--state` 时自动隔离仓库状态。
+| 检查结果 | 自动处理 |
+| --- | --- |
+| 上游数据和构建脚本均未变化，现有文件校验通过 | 跳过重建，不产生提交 |
+| 上游数据或构建脚本变化 | 重新计算交集。规则有变化时更新 `dist/` 和指纹，规则相同时只更新指纹 |
+| 基准文件有效，但 Surge 列表缺失或校验不通过 | 重新生成并校验列表 |
+| 下载失败、基准文件缺失或解析失败、任一协议族结果为空，或输出校验失败 | 停止本次发布，保留仓库中的上一版 |
+
+如需提前检查，可在 [Actions](https://github.com/v2raye/cn-ip/actions/workflows/update.yml) 中选择 **Run workflow**。勾选 `force` 可在输入未变化时强制重建。文件内容没有变化时不会重复提交。
 
 ## 订阅链接
 
@@ -41,13 +36,35 @@
 https://raw.githubusercontent.com/v2raye/cn-ip/main/dist/cn-ip.txt
 ```
 
+## 数据源与生成逻辑
+
+| 输入 | 文件 | 许可 |
+| --- | --- | --- |
+| [IPLocate.io](https://www.iplocate.io)（[iplocate/ip-address-databases](https://github.com/iplocate/ip-address-databases)） | `ip-to-country.csv.zip`（流式解压，筛选 `country_code == CN`） | CC BY-SA 4.0 |
+| [china-operator-ip](https://github.com/gaoyifan/china-operator-ip) | `ip-lists` 分支的 `china.txt`、`china6.txt` | MIT |
+
+[构建脚本](scripts/build.py) 分别计算 IPv4 和 IPv6 的地址交集，过滤特殊用途地址，再将结果无损合并为 CIDR。相邻网段合并后，条目数可能减少，实际覆盖范围仍可能增加。
+
+- IPv4 排除私网、CGNAT、保留地址和组播地址等特殊用途网段。
+- IPv6 仅保留 `2000::/3` 内的地址，并排除 `2001::/23`、`2001:db8::/32`、`2002::/16`、`3fff::/20` 等特殊用途网段。
+- [指纹文件](state/upstream-sha256.json) 记录解压后的 `ip-to-country.csv`、`china.txt`、`china6.txt`、构建脚本和三个输出文件的 SHA-256。
+- 自动发布使用 [cn-ip.txt](dist/cn-ip.txt) 作为统计基准。提交 PR 时请修改生成逻辑，避免直接修改 `dist/` 或 `state/`，否则校验会失败。
+
 ## 本地运行与校验
 
+使用与工作流一致的 Python 3.12，在仓库根目录运行以下命令。
+
 ```sh
+# 运行单元测试并校验现有文件，无需下载上游数据
 python3 -m unittest discover -s scripts -v
 python3 scripts/build.py --verify-dist
-python3 scripts/build.py
+
+# 下载上游数据，在独立目录试构建，不修改仓库中的规则和指纹
+python3 scripts/build.py --out build-preview --baseline dist --require-baseline --force
+python3 scripts/build.py --out build-preview --verify-dist
 ```
+
+如需在本地更新 `dist/` 和 `state/`，运行 `python3 scripts/build.py --require-baseline`。
 
 ## Attribution & License
 
