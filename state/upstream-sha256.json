@@ -1,11 +1,11 @@
 {
-  "ip-to-country.csv": "f0530bf49eda4e468c6b1585e36434d5961b678d97849a5e031c8fada7a61349",
-  "china.txt": "e2ae203f6a18cb75234ce751fd05b125f2967be6703a597b961a7da2ccd4feab",
-  "china6.txt": "4edef70b5d8064ecbc35a7af9b4eb618d1155504df123173aaf847ca14ecab5a",
+  "ip-to-country.csv": "5c3d9737f6bc60cb04cac13e96bf85cd175b759273fe5c3279c80d004a4155e2",
+  "china.txt": "8024c93391c3716a68512569282dc034d7694bbc691582f04d8e737f871c412e",
+  "china6.txt": "665a4dd68d3db834b1821b26b5a01825b7cc104064d2755e46ed722aad674519",
   "scripts/build.py": "a94c8ef816d813ec4fdf47a2e07ff7a99e4f05e3c1b05c3ce662a47a7f0d19dd",
   "outputs": {
-    "cn-ip.txt": "7a4a998f2b061d4010a7c0e89bfcc5f402a795fec3416866079005e6477df11f",
-    "surge-cn-ip.list": "70fe72814f0814662f4342b3296c1cd4347c48bc6c88820532f5475ffcbb2eb5",
-    "surge-cn-ip-no-resolve.list": "a9360028af25334ce5e93c230f2d7b4fc9ea2663a8ee090386a1593dc1e4f3be"
+    "cn-ip.txt": "a2d55561b6c9b704172fba3a4b645e9236c74d5c35e5e4d9ef5988140f889487",
+    "surge-cn-ip.list": "b27aa471ee62d1c12db6151376a9dfbb8f19f7145b61ea174e01fbcf3244e6e8",
+    "surge-cn-ip-no-resolve.list": "1c42fd43c5f76472aa5566c5fa214f742399e74717b756d011d12dde99b9a9ef"
   }
 }
